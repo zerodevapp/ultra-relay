@@ -642,6 +642,11 @@ export const rpcOptions: CliCommandOptions<IRpcArgsInput> = {
         alias: "r",
         require: true
     },
+    "validation-fallback-rpc-url": {
+        description: "Same-chain RPC for eth_call when the primary returns HTTP 429",
+        type: "string",
+        require: false
+    },
     "rpc-basic-auth-username": {
         description: "Username for basic auth on RPC requests",
         type: "string",

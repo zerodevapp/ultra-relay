@@ -18,7 +18,8 @@ import {
     reduceLoggedResult,
     reduceLoggedValue,
     sanitizeRpcUrl,
-    stripSensitiveHeaders
+    stripSensitiveHeaders,
+    withValidationFallback
 } from "./customTransport"
 
 const hex = (bytes: number) => `0x${"ab".repeat(bytes)}`
@@ -889,6 +890,42 @@ describe("customTransport HTTP status retries", () => {
     } as unknown as Logger
 
     const serverError = { error: { code: -32000, message: "server error" } }
+
+    it("tries a second endpoint once for a throttled validation call", async () => {
+        replies = [
+            { status: 429, body: serverError },
+            { status: 200, body: { result: "0x01" } }
+        ]
+        requestCount = 0
+        const transport = withValidationFallback(
+            customTransport(`${baseUrl}/primary`, { logger }),
+            customTransport(`${baseUrl}/fallback`, { logger })
+        )({})
+        expect(await transport.request({ method: "eth_call", params: [] })).toBe(
+            "0x01"
+        )
+        expect(requestCount).toBe(2)
+    })
+
+    it("does not send a transaction or retry a logical revert on the fallback", async () => {
+        const transport = withValidationFallback(
+            customTransport(`${baseUrl}/primary`, { logger, retryCount: 0 }),
+            customTransport(`${baseUrl}/fallback`, { logger, retryCount: 0 })
+        )({})
+        replies = [{ status: 429, body: serverError }]
+        requestCount = 0
+        await expect(
+            transport.request({ method: "eth_sendRawTransaction", params: ["0x01"] })
+        ).rejects.toBeInstanceOf(HttpRequestError)
+        expect(requestCount).toBe(1)
+
+        replies = [{ status: 200, body: serverError }]
+        requestCount = 0
+        await expect(
+            transport.request({ method: "eth_call", params: [] })
+        ).rejects.toThrow()
+        expect(requestCount).toBe(1)
+    })
 
     const callWith = async (scripted: Reply[], retryCount: number) => {
         replies = scripted

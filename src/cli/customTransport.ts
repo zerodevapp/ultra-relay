@@ -430,6 +430,38 @@ export function reduceLoggedBody(body: {
     }
 }
 
+export function withValidationFallback(
+    primary: HttpTransport,
+    secondary: HttpTransport
+): HttpTransport {
+    return (options) => {
+        const normal = primary(options)
+        const timeout = Math.max(
+            1,
+            Math.floor((normal.config.timeout ?? 10_000) / 2)
+        )
+        const validationOptions = { ...options, timeout, retryCount: 0 }
+        const first = primary(validationOptions)
+        const fallback = secondary(validationOptions)
+        return {
+            ...normal,
+            async request(args, requestOptions) {
+                if (args.method !== "eth_call") {
+                    return normal.request(args, requestOptions)
+                }
+                try {
+                    return await first.request(args)
+                } catch (error) {
+                    if (!(error instanceof HttpRequestError) || error.status !== 429) {
+                        throw error
+                    }
+                    return fallback.request(args)
+                }
+            }
+        }
+    }
+}
+
 export function customTransport(
     /** URL of the JSON-RPC API. Defaults to the chain's public RPC URL. */
     url_: string,

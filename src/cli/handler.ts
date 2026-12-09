@@ -24,7 +24,11 @@ import { syncShouldThrow } from "../executor/sendTransactionSync"
 import { getSenderManager } from "../executor/senderManager/index"
 import { UtilityWalletMonitor } from "../executor/utilityWalletMonitor"
 import type { IOptionsInput } from "./config"
-import { customTransport, getRpcFetchOptions } from "./customTransport"
+import {
+    customTransport,
+    getRpcFetchOptions,
+    withValidationFallback
+} from "./customTransport"
 import { deploySimulationsContract } from "./deploySimulationsContract"
 import { parseArgs } from "./parseArgs"
 import { setupServer } from "./setupServer"
@@ -180,16 +184,30 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
         }
     }
 
+    const publicClientLogger = logger.child(
+        { module: "public_client" },
+        { level: args.publicClientLogLevel || args.logLevel }
+    )
+    let publicTransport = customTransport(args.rpcUrl, {
+        logger: publicClientLogger,
+        fetchOptions
+    })
+    const fallbackUrl = args.validationFallbackRpcUrl
+    if (fallbackUrl && fallbackUrl !== args.rpcUrl) {
+        const secondary = customTransport(fallbackUrl, {
+            logger: publicClientLogger,
+            fetchOptions: getRpcFetchOptions({ rpcUrl: fallbackUrl })
+        })
+        const fallbackChainId = await createPublicClient({
+            transport: secondary
+        }).getChainId()
+        if (fallbackChainId !== chainId) {
+            throw new Error("Validation fallback RPC returned a different chain ID")
+        }
+        publicTransport = withValidationFallback(publicTransport, secondary)
+    }
     let publicClient = createPublicClient({
-        transport: customTransport(args.rpcUrl, {
-            logger: logger.child(
-                { module: "public_client" },
-                {
-                    level: args.publicClientLogLevel || args.logLevel
-                }
-            ),
-            fetchOptions
-        }),
+        transport: publicTransport,
         pollingInterval: args.blockTime / 4,
         chain
     })
