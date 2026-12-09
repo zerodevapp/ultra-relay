@@ -5,6 +5,7 @@ import {
     type HttpTransport,
     type HttpTransportConfig,
     RpcRequestError,
+    TimeoutError,
     UrlRequiredError,
     createTransport,
     getAbiItem,
@@ -15,7 +16,7 @@ import {
 } from "viem"
 import { formatAbiItem, rpc } from "viem/utils"
 import { simulationErrors } from "../rpc/estimation/utils"
-import { EntryPointV06Abi } from "../types/contracts"
+import { EntryPointV06Abi, pimlicoSimulationsAbi } from "../types/contracts"
 
 export function getRpcFetchOptions({
     rpcUrl,
@@ -430,9 +431,50 @@ export function reduceLoggedBody(body: {
     }
 }
 
+const entryPointValidationSelectors = new Set(
+    EntryPointV06Abi.filter(
+        (item) =>
+            item.type === "function" &&
+            (item.name === "simulateValidation" ||
+                item.name === "simulateHandleOp")
+    ).map((item) => toFunctionSelector(formatAbiItem(item)))
+)
+
+const pimlicoValidationSelectors = new Set(
+    pimlicoSimulationsAbi
+        .filter(
+            (item) =>
+                item.type === "function" &&
+                (item.name === "simulateValidation" ||
+                    item.name === "simulateHandleOp" ||
+                    item.name === "simulateAndEstimateGas")
+        )
+        .map((item) => toFunctionSelector(formatAbiItem(item)))
+)
+
+export function isValidationCall(
+    request: RpcRequest,
+    entryPoints: readonly string[],
+    pimlicoSimulations: string | undefined
+): boolean {
+    if (request.method !== "eth_call") return false
+    const call = request.params?.[0]
+    if (typeof call?.to !== "string" || typeof call.data !== "string")
+        return false
+    const to = call.to.toLowerCase()
+    const selector = call.data.slice(0, 10).toLowerCase() as Hex
+    return (
+        (pimlicoValidationSelectors.has(selector) &&
+            to === pimlicoSimulations?.toLowerCase()) ||
+        (entryPointValidationSelectors.has(selector) &&
+            entryPoints.some((address) => address.toLowerCase() === to))
+    )
+}
+
 export function withValidationFallback(
     primary: HttpTransport,
-    secondary: HttpTransport
+    secondary: HttpTransport,
+    matches: (request: RpcRequest) => boolean
 ): HttpTransport {
     return (options) => {
         const normal = primary(options)
@@ -446,13 +488,16 @@ export function withValidationFallback(
         return {
             ...normal,
             async request(args, requestOptions) {
-                if (args.method !== "eth_call") {
+                if (!matches(args)) {
                     return normal.request(args, requestOptions)
                 }
                 try {
                     return await first.request(args)
                 } catch (error) {
-                    if (!(error instanceof HttpRequestError) || error.status !== 429) {
+                    if (
+                        !(error instanceof HttpRequestError) ||
+                        error.status !== 429
+                    ) {
                         throw error
                     }
                     return fallback.request(args)
@@ -465,7 +510,11 @@ export function withValidationFallback(
 export function customTransport(
     /** URL of the JSON-RPC API. Defaults to the chain's public RPC URL. */
     url_: string,
-    config: HttpTransportConfig & { logger: Logger; boundCallResponse?: boolean }
+    config: HttpTransportConfig & {
+        logger: Logger
+        boundCallResponse?: (request: RpcRequest) => boolean
+        redactErrorUrl?: boolean
+    }
 ): HttpTransport {
     const {
         fetchOptions,
@@ -484,6 +533,7 @@ export function customTransport(
         }
 
         const sanitizedUrl = sanitizeRpcUrl(url)
+        const errorUrl = config.redactErrorUrl ? sanitizedUrl : url
         const chainId = chain ? String(chain.id) : undefined
         const chainTag = chainId ? ` [chain ${chainId}]` : ""
 
@@ -493,12 +543,14 @@ export function customTransport(
                 name,
                 async request({ method, params }) {
                     const body = { method, params }
-                    const callSignal =
-                        config.boundCallResponse && method === "eth_call"
-                            ? AbortSignal.timeout(timeout)
-                            : undefined
+                    const callSignal = config.boundCallResponse?.(body)
+                        ? AbortSignal.timeout(timeout)
+                        : undefined
                     const requestOptions = callSignal
-                        ? { ...fetchOptions, signal: fetchOptions?.signal ?? callSignal }
+                        ? {
+                              ...fetchOptions,
+                              signal: fetchOptions?.signal ?? callSignal
+                          }
                         : fetchOptions
                     const start = performance.now()
                     let responseHeaders: Record<string, string> | undefined
@@ -528,7 +580,33 @@ export function customTransport(
                         ]
                     }
 
-                    const [{ error, result }] = await fn(body)
+                    const [{ error, result }] = await fn(body).catch(
+                        (error) => {
+                            const malformedThrottle =
+                                httpResponse?.status === 429 &&
+                                error.cause instanceof SyntaxError
+                            if (
+                                error instanceof HttpRequestError &&
+                                (malformedThrottle || config.redactErrorUrl)
+                            ) {
+                                throw new HttpRequestError({
+                                    body,
+                                    headers:
+                                        httpResponse?.headers ?? error.headers,
+                                    status:
+                                        httpResponse?.status ?? error.status,
+                                    url: errorUrl
+                                })
+                            }
+                            if (
+                                config.redactErrorUrl &&
+                                error instanceof TimeoutError
+                            ) {
+                                throw new TimeoutError({ body, url: errorUrl })
+                            }
+                            throw error
+                        }
+                    )
                     const ms = Number((performance.now() - start).toFixed(2))
                     const headersAtMs =
                         ms > 500 && headersAt !== undefined
@@ -599,7 +677,7 @@ export function customTransport(
                                 details: stringify(error),
                                 headers: httpResponse.headers,
                                 status: httpResponse.status,
-                                url
+                                url: errorUrl
                             })
                         }
 
@@ -614,7 +692,7 @@ export function customTransport(
                                         ? 3
                                         : error.code
                             },
-                            url: url
+                            url: errorUrl
                         })
                     }
                     logger.info(

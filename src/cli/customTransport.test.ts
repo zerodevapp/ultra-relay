@@ -9,9 +9,10 @@ import {
 } from "viem"
 import { formatAbiItem } from "viem/utils"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
-import { EntryPointV06Abi } from "../types/contracts"
+import { EntryPointV06Abi, pimlicoSimulationsAbi } from "../types/contracts"
 import {
     customTransport,
+    isValidationCall,
     pickSuccessHeaders,
     reduceLoggedBody,
     reduceLoggedError,
@@ -848,7 +849,7 @@ describe("customTransport HTTP status retries", () => {
     type Reply = {
         status: number
         headers?: Record<string, string>
-        body: Record<string, unknown>
+        body: Record<string, unknown> | string
         bodyDelayMs?: number
     }
 
@@ -866,9 +867,16 @@ describe("customTransport HTTP status retries", () => {
                     "content-type": "application/json",
                     ...reply.headers
                 })
-                const sendBody = () => res.end(
-                    JSON.stringify({ jsonrpc: "2.0", id: 1, ...reply.body })
-                )
+                const sendBody = () =>
+                    res.end(
+                        typeof reply.body === "string"
+                            ? reply.body
+                            : JSON.stringify({
+                                  jsonrpc: "2.0",
+                                  id: 1,
+                                  ...reply.body
+                              })
+                    )
                 if (reply.bodyDelayMs) {
                     res.flushHeaders()
                     setTimeout(sendBody, reply.bodyDelayMs)
@@ -897,22 +905,62 @@ describe("customTransport HTTP status retries", () => {
     } as unknown as Logger
 
     const serverError = { error: { code: -32000, message: "server error" } }
+    const entryPoint = "0x0000000000000000000000000000000000000001"
+    const simulations = "0x0000000000000000000000000000000000000002"
+    const validation = {
+        method: "eth_call",
+        params: [
+            {
+                to: simulations,
+                data: toFunctionSelector(
+                    formatAbiItem(
+                        getAbiItem({
+                            abi: pimlicoSimulationsAbi,
+                            name: "simulateValidation"
+                        })
+                    )
+                )
+            }
+        ]
+    }
+    const matchesValidation = (
+        request: Parameters<typeof isValidationCall>[0]
+    ) => isValidationCall(request, [entryPoint], simulations)
 
-    it("tries a second endpoint once for a throttled validation call", async () => {
+    it("preserves primary retries for calls outside validation", async () => {
         replies = [
-            { status: 429, body: serverError },
+            { status: 503, body: serverError },
             { status: 200, body: { result: "0x01" } }
         ]
         requestCount = 0
         const transport = withValidationFallback(
-            customTransport(`${baseUrl}/primary`, { logger }),
-            customTransport(`${baseUrl}/fallback`, { logger })
+            customTransport(`${baseUrl}/primary`, { logger, retryDelay: 1 }),
+            customTransport(`${baseUrl}/fallback`, { logger }),
+            matchesValidation
         )({})
-        expect(await transport.request({ method: "eth_call", params: [] })).toBe(
-            "0x01"
-        )
+        expect(
+            await transport.request({ method: "eth_call", params: [] })
+        ).toBe("0x01")
         expect(requestCount).toBe(2)
     })
+
+    it.each([serverError, "provider throttled"])(
+        "tries a second endpoint once for a throttled validation call",
+        async (body) => {
+            replies = [
+                { status: 429, body },
+                { status: 200, body: { result: "0x01" } }
+            ]
+            requestCount = 0
+            const transport = withValidationFallback(
+                customTransport(`${baseUrl}/primary`, { logger }),
+                customTransport(`${baseUrl}/fallback`, { logger }),
+                matchesValidation
+            )({})
+            expect(await transport.request(validation)).toBe("0x01")
+            expect(requestCount).toBe(2)
+        }
+    )
 
     it("bounds a fallback call that returns headers but stalls the body", async () => {
         replies = [
@@ -921,31 +969,63 @@ describe("customTransport HTTP status retries", () => {
         ]
         requestCount = 0
         const transport = withValidationFallback(
-            customTransport(baseUrl, { logger, timeout: 200, boundCallResponse: true }),
-            customTransport(baseUrl, { logger, timeout: 200, boundCallResponse: true })
+            customTransport(baseUrl, {
+                logger,
+                timeout: 200,
+                boundCallResponse: matchesValidation
+            }),
+            customTransport(baseUrl, {
+                logger,
+                timeout: 200,
+                boundCallResponse: matchesValidation
+            }),
+            matchesValidation
         )({})
-        await expect(transport.request({ method: "eth_call", params: [] })).rejects.toThrow()
+        await expect(transport.request(validation)).rejects.toThrow()
         expect(requestCount).toBe(2)
     })
 
     it("does not send a transaction or retry a logical revert on the fallback", async () => {
         const transport = withValidationFallback(
             customTransport(`${baseUrl}/primary`, { logger, retryCount: 0 }),
-            customTransport(`${baseUrl}/fallback`, { logger, retryCount: 0 })
+            customTransport(`${baseUrl}/fallback`, { logger, retryCount: 0 }),
+            matchesValidation
         )({})
         replies = [{ status: 429, body: serverError }]
         requestCount = 0
         await expect(
-            transport.request({ method: "eth_sendRawTransaction", params: ["0x01"] })
+            transport.request({
+                method: "eth_sendRawTransaction",
+                params: ["0x01"]
+            })
         ).rejects.toBeInstanceOf(HttpRequestError)
         expect(requestCount).toBe(1)
 
         replies = [{ status: 200, body: serverError }]
         requestCount = 0
-        await expect(
-            transport.request({ method: "eth_call", params: [] })
-        ).rejects.toThrow()
+        await expect(transport.request(validation)).rejects.toThrow()
         expect(requestCount).toBe(1)
+    })
+
+    it("keeps the fallback endpoint credential out of transport errors", async () => {
+        replies = [
+            { status: 429, body: serverError },
+            { status: 503, body: "unavailable" }
+        ]
+        requestCount = 0
+        const transport = withValidationFallback(
+            customTransport(`${baseUrl}/primary`, { logger }),
+            customTransport(`${baseUrl}/fallback?key=private-test-key`, {
+                logger,
+                redactErrorUrl: true
+            }),
+            matchesValidation
+        )({})
+        await expect(transport.request(validation)).rejects.toMatchObject({
+            status: 503,
+            message: expect.not.stringContaining("private-test-key")
+        })
+        expect(requestCount).toBe(2)
     })
 
     const callWith = async (scripted: Reply[], retryCount: number) => {

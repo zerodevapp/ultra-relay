@@ -8,10 +8,12 @@ const logger = { warn() {} } as unknown as Logger
 it("raises a typed internal error when a simulation response cannot be decoded", () => {
     expect(() =>
         decodeSimulateHandleOpError(new Error("unparseable response"), logger)
-    ).toThrow(expect.objectContaining({
-        code: -32603,
-        data: { faultOrigin: "relay_simulation" }
-    }))
+    ).toThrow(
+        expect.objectContaining({
+            code: -32603,
+            data: { faultOrigin: "relay_simulation" }
+        })
+    )
 })
 
 it("keeps a decoded paymaster funding rejection as a validation result", () => {

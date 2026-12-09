@@ -139,9 +139,13 @@ export const simulationErrors = parseAbi([
 ])
 
 function invalidSimulationResponse(): RpcError {
-    return new RpcError("Could not decode the relay simulation response", -32603, {
-        faultOrigin: "relay_simulation"
-    })
+    return new RpcError(
+        "Could not decode the relay simulation response",
+        -32603,
+        {
+            faultOrigin: "relay_simulation"
+        }
+    )
 }
 
 export function decodeSimulateHandleOpError(

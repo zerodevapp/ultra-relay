@@ -643,7 +643,8 @@ export const rpcOptions: CliCommandOptions<IRpcArgsInput> = {
         require: true
     },
     "validation-fallback-rpc-url": {
-        description: "Same-chain RPC for eth_call when the primary returns HTTP 429",
+        description:
+            "Same-chain RPC for validation simulations when the primary returns HTTP 429",
         type: "string",
         require: false
     },
