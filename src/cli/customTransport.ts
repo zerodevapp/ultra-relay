@@ -465,7 +465,7 @@ export function withValidationFallback(
 export function customTransport(
     /** URL of the JSON-RPC API. Defaults to the chain's public RPC URL. */
     url_: string,
-    config: HttpTransportConfig & { logger: Logger }
+    config: HttpTransportConfig & { logger: Logger; boundCallResponse?: boolean }
 ): HttpTransport {
     const {
         fetchOptions,
@@ -493,6 +493,13 @@ export function customTransport(
                 name,
                 async request({ method, params }) {
                     const body = { method, params }
+                    const callSignal =
+                        config.boundCallResponse && method === "eth_call"
+                            ? AbortSignal.timeout(timeout)
+                            : undefined
+                    const requestOptions = callSignal
+                        ? { ...fetchOptions, signal: fetchOptions?.signal ?? callSignal }
+                        : fetchOptions
                     const start = performance.now()
                     let responseHeaders: Record<string, string> | undefined
                     let httpResponse: Response | undefined
@@ -502,7 +509,7 @@ export function customTransport(
                         return [
                             await rpc.http(url, {
                                 body,
-                                fetchOptions,
+                                fetchOptions: requestOptions,
                                 maxResponseBodySize: false,
                                 onResponse: (response) => {
                                     httpResponse = response

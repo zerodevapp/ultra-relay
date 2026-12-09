@@ -188,15 +188,18 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
         { module: "public_client" },
         { level: args.publicClientLogLevel || args.logLevel }
     )
+    const fallbackUrl = args.validationFallbackRpcUrl
+    const usesFallback = !!fallbackUrl && fallbackUrl !== args.rpcUrl
     let publicTransport = customTransport(args.rpcUrl, {
         logger: publicClientLogger,
-        fetchOptions
+        fetchOptions,
+        boundCallResponse: usesFallback
     })
-    const fallbackUrl = args.validationFallbackRpcUrl
-    if (fallbackUrl && fallbackUrl !== args.rpcUrl) {
+    if (usesFallback) {
         const secondary = customTransport(fallbackUrl, {
             logger: publicClientLogger,
-            fetchOptions: getRpcFetchOptions({ rpcUrl: fallbackUrl })
+            fetchOptions: getRpcFetchOptions({ rpcUrl: fallbackUrl }),
+            boundCallResponse: true
         })
         const fallbackChainId = await createPublicClient({
             transport: secondary

@@ -849,6 +849,7 @@ describe("customTransport HTTP status retries", () => {
         status: number
         headers?: Record<string, string>
         body: Record<string, unknown>
+        bodyDelayMs?: number
     }
 
     let server: Server
@@ -865,9 +866,15 @@ describe("customTransport HTTP status retries", () => {
                     "content-type": "application/json",
                     ...reply.headers
                 })
-                res.end(
+                const sendBody = () => res.end(
                     JSON.stringify({ jsonrpc: "2.0", id: 1, ...reply.body })
                 )
+                if (reply.bodyDelayMs) {
+                    res.flushHeaders()
+                    setTimeout(sendBody, reply.bodyDelayMs)
+                } else {
+                    sendBody()
+                }
             })
         })
         await new Promise<void>((resolve) => {
@@ -904,6 +911,20 @@ describe("customTransport HTTP status retries", () => {
         expect(await transport.request({ method: "eth_call", params: [] })).toBe(
             "0x01"
         )
+        expect(requestCount).toBe(2)
+    })
+
+    it("bounds a fallback call that returns headers but stalls the body", async () => {
+        replies = [
+            { status: 429, body: serverError },
+            { status: 200, body: { result: "0x01" }, bodyDelayMs: 500 }
+        ]
+        requestCount = 0
+        const transport = withValidationFallback(
+            customTransport(baseUrl, { logger, timeout: 200, boundCallResponse: true }),
+            customTransport(baseUrl, { logger, timeout: 200, boundCallResponse: true })
+        )({})
+        await expect(transport.request({ method: "eth_call", params: [] })).rejects.toThrow()
         expect(requestCount).toBe(2)
     })
 
