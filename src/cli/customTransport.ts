@@ -583,6 +583,7 @@ export function customTransport(
                     const [{ error, result }] = await fn(body).catch(
                         (error) => {
                             const malformedThrottle =
+                                callSignal &&
                                 httpResponse?.status === 429 &&
                                 error.cause instanceof SyntaxError
                             if (

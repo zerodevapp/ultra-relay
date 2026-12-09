@@ -856,12 +856,14 @@ describe("customTransport HTTP status retries", () => {
     let server: Server
     let baseUrl: string
     let replies: Reply[] = []
+    const paths: (string | undefined)[] = []
     let requestCount = 0
 
     beforeAll(async () => {
         server = createServer((req, res) => {
             req.on("data", () => {})
             req.on("end", () => {
+                paths[requestCount] = req.url
                 const reply = replies[requestCount++]
                 res.writeHead(reply.status, {
                     "content-type": "application/json",
@@ -942,6 +944,7 @@ describe("customTransport HTTP status retries", () => {
             await transport.request({ method: "eth_call", params: [] })
         ).toBe("0x01")
         expect(requestCount).toBe(2)
+        expect(paths.slice(0, 2)).toEqual(["/primary", "/primary"])
     })
 
     it.each([serverError, "provider throttled"])(
@@ -953,12 +956,19 @@ describe("customTransport HTTP status retries", () => {
             ]
             requestCount = 0
             const transport = withValidationFallback(
-                customTransport(`${baseUrl}/primary`, { logger }),
-                customTransport(`${baseUrl}/fallback`, { logger }),
+                customTransport(`${baseUrl}/primary`, {
+                    logger,
+                    boundCallResponse: matchesValidation
+                }),
+                customTransport(`${baseUrl}/fallback`, {
+                    logger,
+                    boundCallResponse: matchesValidation
+                }),
                 matchesValidation
             )({})
             expect(await transport.request(validation)).toBe("0x01")
             expect(requestCount).toBe(2)
+            expect(paths.slice(0, 2)).toEqual(["/primary", "/fallback"])
         }
     )
 
