@@ -32,6 +32,11 @@ sustained for a few minutes.
 
 ## A wallet this instance does not own shuts the process down
 
+> **Superseded for the Redis sender manager.** It no longer throws
+> `WalletNotFoundError`, and a restart no longer seeds the pool again. See
+> "The wallet pool" below. The shutdown path stays in `ExecutorManager` for a
+> sender manager that throws the error.
+
 The Redis sender manager pops an address from the queue shared by all pods and
 throws `WalletNotFoundError` when it is not one of this instance's keys. The
 popped address is not pushed back, and the queue is only seeded at startup when
@@ -55,13 +60,47 @@ consumes no address), gets the recover-and-requeue behaviour above.
 `resubmitUserOps` also catches and logs a failed drop of a userOp whose re-add
 was refused; that drop was never awaited and could shut the process down.
 
+## The wallet pool
+
+The Redis sender manager kept free wallets in one list and seeded the list at
+startup when it was empty. An empty list has two meanings: never seeded, or
+every wallet leased. An instance that started in the second state pushed every
+wallet again, and two instances could then send from one wallet.
+
+The pool is now two sets, as in upstream Alto (#683, #762):
+
+- `registered` holds every address an instance has registered. A wallet joins
+  `available` only when it is new to `registered`, so a start never adds a
+  leased wallet again. A wallet that is new to the config joins by itself.
+- An address the instance has no key for is returned to `available`, with a
+  warning, and the instance polls again. It is not discarded, because the
+  owner cannot add it a second time.
+
+Consequences:
+
+- **A hard crash loses the wallets the instance held.** Nothing returns them,
+  and a restart does not add them again. To recover, stop every instance of
+  the chain, delete the `wallet-pool` keys of the chain, and start again. A
+  clean shutdown returns its wallets and is not affected.
+- **Replacing the executor keys** needs a bump of `WALLET_POOL_KEY_VERSION`,
+  or the old addresses stay in the pool and every pop of one costs 100 ms.
+- **Upgrade from the list.** While the old list exists, new instances register
+  their wallets but do not make them available; every pop first moves the
+  list's wallets into `available`. Wallets that old instances return to the
+  list are picked up the same way. Do not change the executor keys in the
+  deploy that makes this upgrade: a wallet that is in neither structure would
+  be registered and never become available.
+- **Rollback to the list** is not safe while new instances run: the old code
+  sees an empty list and seeds it. Stop the new instances first.
+
 ## Known follow-ups
 
-- **Executor-key rotation on a shared wallet queue** still only converges by
-  restarting: a new pod does not seed its addresses while old ones remain,
-  and each restart discards one old address. It needs first-class support
-  (seed missing own addresses safely, return or quarantine foreign ones,
-  re-seed at runtime), and a runbook until then.
+- **Executor-key rotation on the shared wallet pool**: new addresses now join
+  by themselves and foreign ones are returned, but retired addresses stay in
+  the pool until `WALLET_POOL_KEY_VERSION` changes. It still needs a way to
+  retire an address at runtime.
+- **Wallets held by an instance that died** are not reclaimed. That needs a
+  lease per instance with a heartbeat.
 - **A failed requeue write can lose a userOp silently**: `resubmitUserOps`
   removes the processing/submitted records before re-adding, and the store
   logs and swallows a failed outstanding write. The fix must keep the userOp

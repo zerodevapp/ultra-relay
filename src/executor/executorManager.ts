@@ -692,10 +692,10 @@ export class ExecutorManager {
                     )
                 )
         }
-        // The popped address was another instance's and is gone from the
-        // shared queue. Retrying would discard one per attempt until the pool
-        // is empty, so once the ops are requeued, shut down: the restart
-        // re-seeds the queue (ADR 0004).
+        // A sender manager that throws this has discarded the popped
+        // address. Retrying would discard one per attempt, so once the ops
+        // are requeued, shut down (ADR 0004). The Redis sender manager
+        // returns the address to the pool and does not throw this.
         if (!acquiredWallet && err instanceof WalletNotFoundError) {
             this.logger.error(
                 {
