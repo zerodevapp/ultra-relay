@@ -220,6 +220,50 @@ describe("createRpcReadCache", () => {
         expect(fees.state.calls).toBe(2)
     })
 
+    it("does not store a head answer asked for before a new head was seen", async () => {
+        const { cache } = setup({ latestTtlMs: 10_000 })
+        const fee = { method: "eth_gasPrice" }
+        const blockNumber = { method: "eth_blockNumber" }
+
+        let release: (value: unknown) => void = () => {}
+        const gate = new Promise((resolve) => {
+            release = resolve
+        })
+        const fees = counter(["0x1", "0x2"])
+        const slowFee = cache.request(fee, async () => {
+            await gate
+            return fees.upstream()
+        })
+        await cache.request(blockNumber, counter(["0x2"]).upstream)
+        release(undefined)
+        expect(await slowFee).toBe("0x1")
+
+        expect(await cache.request(fee, fees.upstream)).toBe("0x2")
+        expect(fees.state.calls).toBe(2)
+    })
+
+    it("does not join a head read that started before a new head was seen", async () => {
+        const { cache } = setup({ latestTtlMs: 10_000 })
+        const fee = { method: "eth_gasPrice" }
+        const blockNumber = { method: "eth_blockNumber" }
+
+        let release: (value: unknown) => void = () => {}
+        const gate = new Promise((resolve) => {
+            release = resolve
+        })
+        const slowFee = cache.request(fee, async () => {
+            await gate
+            return "0x1"
+        })
+        await cache.request(blockNumber, counter(["0x2"]).upstream)
+        const fresh = counter(["0x2"])
+        const afterHead = cache.request(fee, fresh.upstream)
+        release(undefined)
+        expect(await slowFee).toBe("0x1")
+        expect(await afterHead).toBe("0x2")
+        expect(fresh.state.calls).toBe(1)
+    })
+
     it("reuses the tip suggestion across blocks until its own TTL", async () => {
         const { cache, clock } = setup()
         const tip = { method: "eth_maxPriorityFeePerGas" }

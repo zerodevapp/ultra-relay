@@ -27,6 +27,11 @@ type Entry = {
     cacheClass: RpcCacheClass
 }
 
+// When and at which head an upstream call was asked.
+type Asked = { at: number; generation: number }
+
+type Running = Asked & { promise: Promise<unknown> }
+
 const headProbeStorage = new AsyncLocalStorage<boolean>()
 
 /**
@@ -73,8 +78,7 @@ export function createRpcReadCache({
     now?: () => number
 }): RpcReadCache {
     const entries = new Map<string, Entry>()
-    const inflight = new Map<string, Promise<unknown>>()
-    const startedAt = new Map<string, number>()
+    const inflight = new Map<string, Running>()
     let generation = 0
     let headHash: string | null = null
     let headNumber = -1n
@@ -83,13 +87,18 @@ export function createRpcReadCache({
         onResult?.(method, result)
     }
 
-    const observeHead = (method: string, value: unknown) => {
+    // "head": the answer is the chain head; "stale": it is older than the
+    // head; "other": it says nothing about the head.
+    const observeHead = (
+        method: string,
+        value: unknown
+    ): "head" | "stale" | "other" => {
         let number: bigint | undefined
         let hash: string | null = null
         if (method === "eth_getBlockByNumber") {
             const block = value as { number?: string; hash?: string } | null
             if (!block?.number) {
-                return true
+                return "other"
             }
             number = BigInt(block.number)
             hash = block.hash ?? null
@@ -97,12 +106,12 @@ export function createRpcReadCache({
             number = BigInt(value)
         }
         if (number === undefined) {
-            return true
+            return "other"
         }
         // A response from a lagging upstream node must not roll the head back
         // or be stored as the latest block.
         if (number < headNumber) {
-            return false
+            return "stale"
         }
         if (number > headNumber || (hash !== null && hash !== headHash)) {
             generation += 1
@@ -111,7 +120,7 @@ export function createRpcReadCache({
                 headHash = hash
             }
         }
-        return true
+        return "head"
     }
 
     const isFresh = (entry: Entry): boolean => {
@@ -159,34 +168,46 @@ export function createRpcReadCache({
         method: string,
         cacheClass: RpcCacheClass,
         value: unknown,
-        // When the upstream was asked: an answer is as old as its request, so
-        // a slow call does not count as fresh for the whole TTL after it arrives.
-        askedAt: number
+        // An answer is as old as its request: a slow call does not count as
+        // fresh for the whole TTL after it arrives, and a head-scoped answer
+        // asked for before a new head was seen belongs to the old head.
+        asked: Asked
     ) => {
         if (cacheClass === "inflight" || cacheClass === "never") {
             return
         }
-        const isCurrent = observeHead(method, value)
-        if (!isCurrent || isEmpty(value)) {
+        const observed = observeHead(method, value)
+        if (observed === "stale" || isEmpty(value)) {
+            return
+        }
+        if (
+            cacheClass === "head" &&
+            observed === "other" &&
+            asked.generation !== generation
+        ) {
             return
         }
         writeMemory(key, {
             value,
-            storedAt: askedAt,
+            storedAt: asked.at,
             generation,
             cacheClass
         })
     }
 
-    const runShared = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const askNow = (): Asked => ({ at: now(), generation })
+
+    const runShared = <T>(
+        key: string,
+        asked: Asked,
+        fn: () => Promise<T>
+    ): Promise<T> => {
         const promise = fn().finally(() => {
-            if (inflight.get(key) === promise) {
+            if (inflight.get(key)?.promise === promise) {
                 inflight.delete(key)
-                startedAt.delete(key)
             }
         })
-        inflight.set(key, promise)
-        startedAt.set(key, now())
+        inflight.set(key, { ...asked, promise })
         return promise
     }
 
@@ -196,12 +217,15 @@ export function createRpcReadCache({
     ): Promise<unknown> | undefined => {
         const running = inflight.get(key)
         if (!running || cacheClass === "inflight") {
-            return running
+            return running?.promise
+        }
+        if (cacheClass === "head" && running.generation !== generation) {
+            return undefined
         }
         const ttlMs = cacheClass === "fee" ? feeTtlMs : latestTtlMs
-        const ageMs = now() - (startedAt.get(key) ?? 0)
+        const ageMs = now() - running.at
         return ageMs <= Math.max(ttlMs, MIN_JOIN_WINDOW_MS)
-            ? running
+            ? running.promise
             : undefined
     }
 
@@ -220,13 +244,13 @@ export function createRpcReadCache({
             }
             const key = `${method}:${stringify(params ?? [])}`
             const storable = cacheClass !== "inflight"
-            const askedAt = now()
+            const asked = askNow()
 
             // The head probe always reads the upstream, then refreshes the cache.
             if (isHeadProbe() && method === "eth_getBlockByNumber") {
                 record(method, "bypass")
                 const result = await upstream()
-                store(key, method, cacheClass, result, askedAt)
+                store(key, method, cacheClass, result, asked)
                 return result
             }
 
@@ -234,7 +258,7 @@ export function createRpcReadCache({
                 const entry = storable ? readMemory(key) : undefined
                 const ageMs = entry ? now() - entry.storedAt : 0
                 const wouldCoalesce = joinable(key, cacheClass) !== undefined
-                const result = await runShared(key, upstream)
+                const result = await runShared(key, asked, upstream)
                 if (entry) {
                     const matches = stringify(entry.value) === stringify(result)
                     record(method, matches ? "shadow_match" : "shadow_mismatch")
@@ -244,7 +268,7 @@ export function createRpcReadCache({
                 } else {
                     record(method, wouldCoalesce ? "shadow_coalesced" : "miss")
                 }
-                store(key, method, cacheClass, result, askedAt)
+                store(key, method, cacheClass, result, asked)
                 return result
             }
 
@@ -262,10 +286,10 @@ export function createRpcReadCache({
                 return running as Promise<T>
             }
 
-            return runShared(key, async () => {
+            return runShared(key, asked, async () => {
                 record(method, "miss")
                 const result = await upstream()
-                store(key, method, cacheClass, result, askedAt)
+                store(key, method, cacheClass, result, asked)
                 return result
             })
         }
