@@ -7,44 +7,26 @@ import type { AltoConfig } from "../../createConfig"
 import type { SenderManager } from "../senderManager"
 
 // The pool keeps every address ever registered. Bump this when the executor
-// keys are replaced, otherwise instances keep popping the old addresses.
+// keys are replaced, otherwise instances keep popping the old addresses. Bump
+// it only with every instance of the chain stopped: instances on different
+// versions use different pools.
 const WALLET_POOL_KEY_VERSION = "v1"
 
 // Registers this instance's wallets. A wallet joins the available set only
 // the first time any instance registers it, so an instance that starts while
 // wallets are leased does not make them available a second time.
 //
-// Upgrade from the list-based queue (KEYS[3]): while that list exists, its
-// wallets and the ones leased by old instances come back through the list,
-// and POP_WALLET_SCRIPT moves them over. They are registered here but not
-// made available, or they would be in the pool twice.
-//
-// KEYS[1] = available set, KEYS[2] = registered set, KEYS[3] = legacy list
+// KEYS[1] = available set, KEYS[2] = registered set
 // ARGV = wallet addresses
 const ADD_WALLETS_SCRIPT = `
-local legacy = redis.call('EXISTS', KEYS[3])
 local added = {}
 for _, wallet in ipairs(ARGV) do
-    if redis.call('SADD', KEYS[2], wallet) == 1 and legacy == 0 then
+    if redis.call('SADD', KEYS[2], wallet) == 1 then
         redis.call('SADD', KEYS[1], wallet)
         table.insert(added, wallet)
     end
 end
 return added
-`
-
-// Takes one available wallet. It first moves every wallet from the legacy
-// list into the available set, so wallets that old instances return are not
-// stranded. Remove the legacy part once no relay runs the list-based queue.
-//
-// KEYS[1] = available set, KEYS[2] = legacy list
-const POP_WALLET_SCRIPT = `
-local wallet = redis.call('RPOP', KEYS[2])
-while wallet do
-    redis.call('SADD', KEYS[1], wallet)
-    wallet = redis.call('RPOP', KEYS[2])
-end
-return redis.call('SPOP', KEYS[1])
 `
 
 // Two Redis sets:
@@ -60,18 +42,16 @@ async function createRedisWalletPool({
     config: AltoConfig
     entries: string[]
 }) {
-    const { senderManagerQueue: legacyQueueKey, walletPool } =
-        getRedisKeys(config)
+    const { walletPool } = getRedisKeys(config)
     const keyPrefix = `${walletPool}:${WALLET_POOL_KEY_VERSION}`
     const availableKey = `${keyPrefix}:available`
     const registeredKey = `${keyPrefix}:registered`
 
     const addedWallets = (await redis.eval(
         ADD_WALLETS_SCRIPT,
-        3,
+        2,
         availableKey,
         registeredKey,
-        legacyQueueKey,
         ...entries
     )) as string[]
 
@@ -79,13 +59,7 @@ async function createRedisWalletPool({
         availableKey,
         addedWallets,
         size: () => redis.scard(availableKey),
-        pop: () =>
-            redis.eval(
-                POP_WALLET_SCRIPT,
-                2,
-                availableKey,
-                legacyQueueKey
-            ) as Promise<string | null>,
+        pop: () => redis.spop(availableKey),
         push: (entry: string) => redis.sadd(availableKey, entry)
     }
 }
@@ -203,8 +177,11 @@ export const createRedisSenderManager = async ({
             return wallet
         },
         markWalletProcessed: async (wallet: Account) => {
-            if (activeWallets.delete(wallet)) {
+            if (activeWallets.has(wallet)) {
+                // Redis first: if the write fails, the wallet stays active
+                // and the shutdown path can return it.
                 await walletPool.push(wallet.address)
+                activeWallets.delete(wallet)
                 const len = await walletPool.size()
                 metrics.walletsAvailable.set(len)
             } else {

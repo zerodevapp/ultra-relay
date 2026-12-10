@@ -23,8 +23,8 @@ describe("getRedisStorePrefix", () => {
 
 describe("getRedisKeys", () => {
     it("is unchanged for the default prefix", () => {
-        expect(getRedisKeys(cfg(8453, "alto")).senderManagerQueue).toBe(
-            "alto:8453:sender-manager"
+        expect(getRedisKeys(cfg(8453, "alto")).walletPool).toBe(
+            "alto:8453:wallet-pool"
         )
     })
 

@@ -28,10 +28,6 @@ export const getRedisKeys = (config: AltoConfig) => {
         // Gas price queue
         gasPriceQueue: `${prefix}:gas-price`,
 
-        // Sender manager queue (list). Replaced by the wallet pool; read only
-        // to move its wallets over during the upgrade.
-        senderManagerQueue: `${prefix}:sender-manager`,
-
         // Executor wallet pool (sets)
         walletPool: `${prefix}:wallet-pool`
     }

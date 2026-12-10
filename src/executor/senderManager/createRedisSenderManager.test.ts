@@ -4,15 +4,14 @@ import { createRedisSenderManager } from "./createRedisSenderManager"
 
 // Minimal in-memory stand-in for the commands the sender manager uses.
 // Hand-rolled (not ioredis-mock) so fake timers can't interfere with command
-// completion and so scard can be made to fail on demand. The two scripts are
-// told apart by their key count and mirrored here; the Lua itself runs
+// completion and so scard can be made to fail on demand. The registration
+// script is mirrored here; the Lua itself runs
 // against a real Redis in createRedisSenderManager.script.test.ts.
 // Wrapped in vi.hoisted because vi.mock factories run before module-level
 // statements.
-const { sets, lists, calls, state, FakeRedis } = vi.hoisted(() => {
+const { sets, calls, state, FakeRedis } = vi.hoisted(() => {
     // Arrays keep insertion order, so "pop" is deterministic in tests.
     const sets = new Map<string, string[]>()
-    const lists = new Map<string, string[]>()
     const calls = { pop: 0, scard: 0 }
     const state = { failScard: false }
 
@@ -33,30 +32,25 @@ const { sets, lists, calls, state, FakeRedis } = vi.hoisted(() => {
         sadd(key: string, value: string) {
             return Promise.resolve(sadd(key, value))
         }
-        eval(_script: string, numKeys: number, ...args: string[]) {
-            if (numKeys === 3) {
-                // ADD_WALLETS_SCRIPT
-                const [available, registered, legacy, ...wallets] = args
-                const hasLegacy = (lists.get(legacy)?.length ?? 0) > 0
-                const added: string[] = []
-                for (const wallet of wallets) {
-                    if (sadd(registered, wallet) === 1 && !hasLegacy) {
-                        sadd(available, wallet)
-                        added.push(wallet)
-                    }
-                }
-                return Promise.resolve(added)
-            }
-            // POP_WALLET_SCRIPT
+        spop(key: string) {
             calls.pop++
-            const [available, legacy] = args
-            const list = lists.get(legacy) ?? []
-            while (list.length > 0) sadd(available, list.pop() as string)
-            return Promise.resolve(sets.get(available)?.shift() ?? null)
+            return Promise.resolve(sets.get(key)?.shift() ?? null)
+        }
+        eval(_script: string, _numKeys: number, ...args: string[]) {
+            // ADD_WALLETS_SCRIPT
+            const [available, registered, ...wallets] = args
+            const added: string[] = []
+            for (const wallet of wallets) {
+                if (sadd(registered, wallet) === 1) {
+                    sadd(available, wallet)
+                    added.push(wallet)
+                }
+            }
+            return Promise.resolve(added)
         }
     }
 
-    return { sets, lists, calls, state, FakeRedis }
+    return { sets, calls, state, FakeRedis }
 })
 
 vi.mock("ioredis", () => ({ default: FakeRedis, Redis: FakeRedis }))
@@ -64,7 +58,6 @@ vi.mock("ioredis", () => ({ default: FakeRedis, Redis: FakeRedis }))
 const redisEndpoint = "redis://fake"
 const AVAILABLE = "test:42161:wallet-pool:v1:available"
 const REGISTERED = "test:42161:wallet-pool:v1:registered"
-const LEGACY_QUEUE = "test:42161:sender-manager"
 const wallets = [
     { address: "0x1111111111111111111111111111111111111111" },
     { address: "0x2222222222222222222222222222222222222222" }
@@ -91,7 +84,6 @@ const create = (cfg = config) =>
 
 const reset = () => {
     sets.clear()
-    lists.clear()
     calls.pop = 0
     calls.scard = 0
     state.failScard = false
@@ -200,28 +192,5 @@ describe("createRedisSenderManager wallet registration", () => {
         await create()
 
         expect(sets.get(AVAILABLE)).toEqual([wallets[1].address])
-    })
-})
-
-describe("createRedisSenderManager upgrade from the list-based queue", () => {
-    beforeEach(reset)
-
-    it("takes wallets from the old list and does not add leased ones again", async () => {
-        // An old instance holds wallet 2; wallet 1 is free in the old list.
-        lists.set(LEGACY_QUEUE, [wallets[0].address])
-
-        const manager = await create()
-        expect(sets.get(AVAILABLE) ?? []).toEqual([])
-
-        const first = await manager.getWallet()
-        expect(first.address).toBe(wallets[0].address)
-        expect(lists.get(LEGACY_QUEUE)).toEqual([])
-
-        // The old instance finishes and returns wallet 2 to the old list.
-        lists.get(LEGACY_QUEUE)?.unshift(wallets[1].address)
-
-        const second = await manager.getWallet()
-        expect(second.address).toBe(wallets[1].address)
-        expect(sets.get(AVAILABLE)).toEqual([])
     })
 })

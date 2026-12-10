@@ -81,15 +81,16 @@ Consequences:
 - **A hard crash loses the wallets the instance held.** Nothing returns them,
   and a restart does not add them again. To recover, stop every instance of
   the chain, delete the `wallet-pool` keys of the chain, and start again. A
-  clean shutdown returns its wallets and is not affected.
+  clean shutdown returns the wallets it holds, but a bundle that waits for a
+  wallet can take one during the shutdown, and that wallet is lost the same
+  way. Alert on the pool size.
 - **Replacing the executor keys** needs a bump of `WALLET_POOL_KEY_VERSION`,
   or the old addresses stay in the pool and every pop of one costs 100 ms.
-- **Upgrade from the list.** While the old list exists, new instances register
-  their wallets but do not make them available; every pop first moves the
-  list's wallets into `available`. Wallets that old instances return to the
-  list are picked up the same way. Do not change the executor keys in the
-  deploy that makes this upgrade: a wallet that is in neither structure would
-  be registered and never become available.
+- **Upgrade from the list.** There is no migration code. In the deploy that
+  makes this upgrade, old instances keep the list and new instances use the
+  pool, so one wallet can be leased from both until the old instances exit.
+  This is the same exposure as each start before this change, and it ends
+  with the deploy. Deploy at a quiet time and check the pool size afterwards.
 - **Rollback to the list** is not safe while new instances run: the old code
   sees an empty list and seeds it. Stop the new instances first.
 
