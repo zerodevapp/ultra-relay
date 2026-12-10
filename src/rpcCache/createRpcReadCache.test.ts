@@ -403,6 +403,22 @@ describe("createRpcReadCache", () => {
     })
 
     describe("shadow mode", () => {
+        it("records when a cached read would have hidden an upstream error", async () => {
+            const { cache, results } = setup({ mode: "shadow" })
+            await cache.request(gasPrice, counter(["0x1"]).upstream)
+            const upstreamError = new Error("upstream failed")
+
+            await expect(
+                cache.request(gasPrice, async () => {
+                    throw upstreamError
+                })
+            ).rejects.toBe(upstreamError)
+            expect(results).toEqual([
+                "eth_gasPrice:miss",
+                "eth_gasPrice:shadow_mismatch"
+            ])
+        })
+
         it("always calls the upstream and reports what a hit would have returned", async () => {
             const { cache, results, clock } = setup({
                 mode: "shadow"

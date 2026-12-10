@@ -217,7 +217,14 @@ export function createRpcReadCache({
                 return entry.value as T
             }
             if (entry) {
-                const result = await upstream()
+                let result: T
+                try {
+                    result = await upstream()
+                } catch (error) {
+                    // A cache hit in on mode would have hidden this failure.
+                    record(method, "shadow_mismatch")
+                    throw error
+                }
                 const matches = stringify(entry.value) === stringify(result)
                 record(method, matches ? "shadow_match" : "shadow_mismatch")
                 return result
