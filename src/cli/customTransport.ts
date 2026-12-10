@@ -15,6 +15,7 @@ import {
 } from "viem"
 import { formatAbiItem, rpc } from "viem/utils"
 import { simulationErrors } from "../rpc/estimation/utils"
+import type { RpcReadCache } from "../rpcCache"
 import { EntryPointV06Abi } from "../types/contracts"
 
 export function getRpcFetchOptions({
@@ -433,23 +434,25 @@ export function reduceLoggedBody(body: {
 export function customTransport(
     /** URL of the JSON-RPC API. Defaults to the chain's public RPC URL. */
     url_: string,
-    config: HttpTransportConfig & { logger: Logger }
+    config: HttpTransportConfig & { logger: Logger; rpcCache?: RpcReadCache }
 ): HttpTransport {
     const {
         fetchOptions,
         key = "http",
         name = "HTTP JSON-RPC",
         retryDelay,
-        logger
+        logger,
+        rpcCache
     } = config
 
     return ({ chain, retryCount: retryCount_, timeout: timeout_ }) => {
         const retryCount = config.retryCount ?? retryCount_
         const timeout = timeout_ ?? config.timeout ?? 10_000
-        const url = url_ || chain?.rpcUrls.default.http[0]
-        if (!url) {
+        const resolvedUrl = url_ || chain?.rpcUrls.default.http[0]
+        if (!resolvedUrl) {
             throw new UrlRequiredError()
         }
+        const url: string = resolvedUrl
 
         const sanitizedUrl = sanitizeRpcUrl(url)
         const chainId = chain ? String(chain.id) : undefined
@@ -460,143 +463,12 @@ export function customTransport(
                 key,
                 name,
                 async request({ method, params }) {
-                    const body = { method, params }
-                    const start = performance.now()
-                    let responseHeaders: Record<string, string> | undefined
-                    let httpResponse: Response | undefined
-                    // viem's timeout covers only up to headers; the body read is unbounded.
-                    let headersAt: number | undefined
-                    const fn = async (body: RpcRequest) => {
-                        return [
-                            await rpc.http(url, {
-                                body,
-                                fetchOptions,
-                                maxResponseBodySize: false,
-                                onResponse: (response) => {
-                                    httpResponse = response
-                                    headersAt = performance.now()
-                                    responseHeaders = Object.fromEntries(
-                                        response.headers.entries()
-                                    )
-                                },
-                                // Sync sends return at inclusion; geth and Nitro
-                                // hold them up to 20 s, reth 30 s.
-                                timeout:
-                                    method === "eth_sendRawTransactionSync"
-                                        ? 35_000
-                                        : timeout
-                            })
-                        ]
+                    if (!rpcCache) {
+                        return requestUpstream({ method, params })
                     }
-
-                    const [{ error, result }] = await fn(body)
-                    const ms = Number((performance.now() - start).toFixed(2))
-                    const headersAtMs =
-                        ms > 500 && headersAt !== undefined
-                            ? Number((headersAt - start).toFixed(2))
-                            : undefined
-                    // Escape hatch: --public-client-log-level debug (or the
-                    // wallet equivalent) puts the untouched payloads back in
-                    // the logs. Resolved once per call, not once per field.
-                    const logFullPayload = logger.isLevelEnabled("debug")
-                    if (error) {
-                        let loggerFn = logger.error.bind(logger)
-
-                        // EIP-7966 code 4: accepted, not yet included.
-                        if (
-                            method === "eth_sendRawTransactionSync" &&
-                            error?.code === 4
-                        ) {
-                            loggerFn = logger.info.bind(logger)
-                        }
-
-                        if (isHex(error?.data) && error?.data?.length > 10) {
-                            const errorSelector = slice(error?.data, 0, 4)
-
-                            if (
-                                [
-                                    EXECUTION_RESULT_SELECTOR,
-                                    VALIDATION_RESULT_SELECTOR,
-                                    FAILED_OP_SELECTOR,
-                                    CALLPHASE_REVERTED_SELECTOR
-                                ].includes(errorSelector as Hex)
-                            ) {
-                                loggerFn = logger.info.bind(logger)
-                            }
-                        }
-
-                        loggerFn(
-                            {
-                                err: logFullPayload
-                                    ? error
-                                    : reduceLoggedError(error),
-                                body: logFullPayload
-                                    ? body
-                                    : reduceLoggedBody(body),
-                                method,
-                                ms,
-                                headersAtMs,
-                                success: false,
-                                chainId,
-                                url: sanitizedUrl,
-                                responseHeaders:
-                                    stripSensitiveHeaders(responseHeaders)
-                            },
-                            `upstream RPC ${method} to ${sanitizedUrl}${chainTag} failed after ${ms}ms`
-                        )
-
-                        // viem 2.56 returns JSON-RPC errors from non-2xx
-                        // responses instead of throwing; keep the HTTP status
-                        // and headers so 429/5xx retries and Retry-After work.
-                        // Other statuses keep the typed JSON-RPC error, so a
-                        // 400/-32601 still marks eth_fillTransaction as
-                        // unsupported.
-                        if (
-                            httpResponse &&
-                            RETRYABLE_HTTP_STATUSES.has(httpResponse.status)
-                        ) {
-                            throw new HttpRequestError({
-                                body,
-                                details: stringify(error),
-                                headers: httpResponse.headers,
-                                status: httpResponse.status,
-                                url
-                            })
-                        }
-
-                        throw new RpcRequestError({
-                            body,
-                            error: {
-                                ...error,
-                                // 24 Aug 2024, etherlink throws -32003 error code for eth_call
-                                code:
-                                    method === "eth_call" &&
-                                    error.code === -32003
-                                        ? 3
-                                        : error.code
-                            },
-                            url: url
-                        })
-                    }
-                    logger.info(
-                        {
-                            body: logFullPayload
-                                ? body
-                                : reduceLoggedBody(body),
-                            result: logFullPayload
-                                ? result
-                                : reduceLoggedResult(method, result),
-                            method,
-                            ms,
-                            headersAtMs,
-                            success: true,
-                            chainId,
-                            url: sanitizedUrl,
-                            responseHeaders: pickSuccessHeaders(responseHeaders)
-                        },
-                        `upstream RPC ${method} to ${sanitizedUrl}${chainTag} succeeded in ${ms}ms`
+                    return rpcCache.request({ method, params }, () =>
+                        requestUpstream({ method, params })
                     )
-                    return result
                 },
                 retryCount,
                 retryDelay,
@@ -608,5 +480,143 @@ export function customTransport(
                 url
             }
         )
+
+        async function requestUpstream({
+            method,
+            params
+        }: {
+            method: string
+            params?: unknown
+        }) {
+            const body = { method, params }
+            const start = performance.now()
+            let responseHeaders: Record<string, string> | undefined
+            let httpResponse: Response | undefined
+            // viem's timeout covers only up to headers; the body read is unbounded.
+            let headersAt: number | undefined
+            const fn = async (body: RpcRequest) => {
+                return [
+                    await rpc.http(url, {
+                        body,
+                        fetchOptions,
+                        maxResponseBodySize: false,
+                        onResponse: (response) => {
+                            httpResponse = response
+                            headersAt = performance.now()
+                            responseHeaders = Object.fromEntries(
+                                response.headers.entries()
+                            )
+                        },
+                        // Sync sends return at inclusion; geth and Nitro
+                        // hold them up to 20 s, reth 30 s.
+                        timeout:
+                            method === "eth_sendRawTransactionSync"
+                                ? 35_000
+                                : timeout
+                    })
+                ]
+            }
+
+            const [{ error, result }] = await fn(body)
+            const ms = Number((performance.now() - start).toFixed(2))
+            const headersAtMs =
+                ms > 500 && headersAt !== undefined
+                    ? Number((headersAt - start).toFixed(2))
+                    : undefined
+            // Escape hatch: --public-client-log-level debug (or the
+            // wallet equivalent) puts the untouched payloads back in
+            // the logs. Resolved once per call, not once per field.
+            const logFullPayload = logger.isLevelEnabled("debug")
+            if (error) {
+                let loggerFn = logger.error.bind(logger)
+
+                // EIP-7966 code 4: accepted, not yet included.
+                if (
+                    method === "eth_sendRawTransactionSync" &&
+                    error?.code === 4
+                ) {
+                    loggerFn = logger.info.bind(logger)
+                }
+
+                if (isHex(error?.data) && error?.data?.length > 10) {
+                    const errorSelector = slice(error?.data, 0, 4)
+
+                    if (
+                        [
+                            EXECUTION_RESULT_SELECTOR,
+                            VALIDATION_RESULT_SELECTOR,
+                            FAILED_OP_SELECTOR,
+                            CALLPHASE_REVERTED_SELECTOR
+                        ].includes(errorSelector as Hex)
+                    ) {
+                        loggerFn = logger.info.bind(logger)
+                    }
+                }
+
+                loggerFn(
+                    {
+                        err: logFullPayload ? error : reduceLoggedError(error),
+                        body: logFullPayload ? body : reduceLoggedBody(body),
+                        method,
+                        ms,
+                        headersAtMs,
+                        success: false,
+                        chainId,
+                        url: sanitizedUrl,
+                        responseHeaders: stripSensitiveHeaders(responseHeaders)
+                    },
+                    `upstream RPC ${method} to ${sanitizedUrl}${chainTag} failed after ${ms}ms`
+                )
+
+                // viem 2.56 returns JSON-RPC errors from non-2xx
+                // responses instead of throwing; keep the HTTP status
+                // and headers so 429/5xx retries and Retry-After work.
+                // Other statuses keep the typed JSON-RPC error, so a
+                // 400/-32601 still marks eth_fillTransaction as
+                // unsupported.
+                if (
+                    httpResponse &&
+                    RETRYABLE_HTTP_STATUSES.has(httpResponse.status)
+                ) {
+                    throw new HttpRequestError({
+                        body,
+                        details: stringify(error),
+                        headers: httpResponse.headers,
+                        status: httpResponse.status,
+                        url
+                    })
+                }
+
+                throw new RpcRequestError({
+                    body,
+                    error: {
+                        ...error,
+                        // 24 Aug 2024, etherlink throws -32003 error code for eth_call
+                        code:
+                            method === "eth_call" && error.code === -32003
+                                ? 3
+                                : error.code
+                    },
+                    url: url
+                })
+            }
+            logger.info(
+                {
+                    body: logFullPayload ? body : reduceLoggedBody(body),
+                    result: logFullPayload
+                        ? result
+                        : reduceLoggedResult(method, result),
+                    method,
+                    ms,
+                    headersAtMs,
+                    success: true,
+                    chainId,
+                    url: sanitizedUrl,
+                    responseHeaders: pickSuccessHeaders(responseHeaders)
+                },
+                `upstream RPC ${method} to ${sanitizedUrl}${chainTag} succeeded in ${ms}ms`
+            )
+            return result
+        }
     }
 }

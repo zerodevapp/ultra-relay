@@ -256,7 +256,15 @@ export function createMetrics(registry: Registry, register = true) {
         }
     })
 
+    const rpcCacheRequests = new Counter({
+        name: "ultra_relay_rpc_cache_requests_total",
+        help: "Upstream RPC reads seen by the read cache, by outcome",
+        labelNames: ["rpc_method", "result"] as const,
+        registers
+    })
+
     return {
+        rpcCacheRequests,
         httpRequests,
         httpRequestsDuration,
         userOperationsInMempool,

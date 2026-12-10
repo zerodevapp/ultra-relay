@@ -345,6 +345,10 @@ export const redisArgsSchema = z.object({
     "enable-redis-receipt-cache": z.boolean().default(false),
     "redis-key-prefix": z.string().default("alto"),
     "redis-endpoint": z.string().optional(),
+    "rpc-cache-mode": z.enum(["off", "shadow", "on"]).default("off"),
+    "rpc-cache-latest-ttl": z.number().int().min(0).optional(),
+    "rpc-cache-fee-ttl": z.number().int().min(0).default(1000),
+    "rpc-cache-max-entries": z.number().int().min(1).default(2048),
     "redis-events-queue-endpoint": z.string().optional(),
     "redis-events-queue-name": z.string().optional()
 })

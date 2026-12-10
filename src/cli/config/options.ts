@@ -156,6 +156,33 @@ export const redisOptions: CliCommandOptions<IRedisArgsInput> = {
         type: "string",
         require: false
     },
+    "rpc-cache-mode": {
+        description:
+            "Sharing of upstream RPC reads: off, shadow (measure and compare, upstream still called) or on",
+        type: "string",
+        choices: ["off", "shadow", "on"],
+        require: false,
+        default: "off"
+    },
+    "rpc-cache-latest-ttl": {
+        description:
+            "Longest a read at the latest block is reused when no new block is observed, in milliseconds. Defaults to a quarter of block-time",
+        type: "number",
+        require: false
+    },
+    "rpc-cache-fee-ttl": {
+        description:
+            "How long an eth_maxPriorityFeePerGas answer is reused, in milliseconds",
+        type: "number",
+        require: false,
+        default: 1000
+    },
+    "rpc-cache-max-entries": {
+        description: "Entries kept by the in-process RPC read cache",
+        type: "number",
+        require: false,
+        default: 2048
+    },
     "redis-events-queue-endpoint": {
         description: "Redis endpoint for userOp events queue",
         type: "string",

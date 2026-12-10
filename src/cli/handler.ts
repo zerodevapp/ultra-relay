@@ -23,6 +23,7 @@ import { type AltoConfig, createConfig } from "../createConfig"
 import { syncShouldThrow } from "../executor/sendTransactionSync"
 import { getSenderManager } from "../executor/senderManager/index"
 import { UtilityWalletMonitor } from "../executor/utilityWalletMonitor"
+import { type RpcCacheResult, createRpcReadCache } from "../rpcCache"
 import type { IOptionsInput } from "./config"
 import { customTransport, getRpcFetchOptions } from "./customTransport"
 import { deploySimulationsContract } from "./deploySimulationsContract"
@@ -180,6 +181,32 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
         }
     }
 
+    // Only the read client shares upstream calls. Wallet clients send
+    // transactions and always reach the upstream.
+    // Metrics are created after the clients, so the counter is bound later.
+    const rpcCacheMetrics: {
+        record?: (method: string, result: RpcCacheResult) => void
+    } = {}
+    const rpcCacheLogger = logger.child({ module: "rpc_cache" })
+    const rpcCache =
+        args.rpcCacheMode === "off"
+            ? undefined
+            : createRpcReadCache({
+                  mode: args.rpcCacheMode,
+                  // Default to the block watcher's polling interval.
+                  latestTtlMs:
+                      args.rpcCacheLatestTtl ?? Math.floor(args.blockTime / 4),
+                  feeTtlMs: args.rpcCacheFeeTtl,
+                  maxEntries: args.rpcCacheMaxEntries,
+                  onResult: (method, result) =>
+                      rpcCacheMetrics.record?.(method, result),
+                  onShadowMismatch: ({ method, ageMs }) =>
+                      rpcCacheLogger.info(
+                          { method, ageMs },
+                          "rpc cache shadow mismatch"
+                      )
+              })
+
     let publicClient = createPublicClient({
         transport: customTransport(args.rpcUrl, {
             logger: logger.child(
@@ -188,7 +215,8 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
                     level: args.publicClientLogLevel || args.logLevel
                 }
             ),
-            fetchOptions
+            fetchOptions,
+            rpcCache
         }),
         pollingInterval: args.blockTime / 4,
         chain
@@ -280,6 +308,8 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
 
     const registry = new Registry()
     const metrics = createMetrics(registry)
+    rpcCacheMetrics.record = (method, result) =>
+        metrics.rpcCacheRequests.labels(method, result).inc()
     startEventLoopMonitorIfEnabled({ config, registry })
 
     await preFlightChecks(config)
