@@ -43,7 +43,7 @@ export function createRpcReadCache({
     feeTtlMs = 1000,
     maxEntries = 2048,
     onResult,
-    now = () => Date.now()
+    now = () => performance.now()
 }: {
     mode: "shadow" | "on"
     /** Longest a head-scoped answer is reused when no new head is observed. */

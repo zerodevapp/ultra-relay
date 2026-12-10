@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { classifyRpcRead } from "./classify"
 import { createRpcReadCache } from "./createRpcReadCache"
 
@@ -94,6 +94,22 @@ describe("createRpcReadCache", () => {
             "eth_gasPrice:hit_memory",
             "eth_gasPrice:miss"
         ])
+    })
+
+    it("expires cached reads when the wall clock moves backwards", async () => {
+        vi.useFakeTimers({ toFake: ["Date", "performance"] })
+        try {
+            const cache = createRpcReadCache({ mode: "on", latestTtlMs: 250 })
+            const { state, upstream } = counter(["0x1", "0x2"])
+            expect(await cache.request(gasPrice, upstream)).toBe("0x1")
+
+            vi.setSystemTime(Date.now() - 60_000)
+            vi.advanceTimersByTime(251)
+            expect(await cache.request(gasPrice, upstream)).toBe("0x2")
+            expect(state.calls).toBe(2)
+        } finally {
+            vi.useRealTimers()
+        }
     })
 
     it("shares one upstream call among concurrent identical reads", async () => {
