@@ -429,5 +429,46 @@ describe("createRpcReadCache", () => {
                 { method: "eth_getBlockByNumber", ageMs: 100 }
             ])
         })
+
+        it("counts the same hits and misses as on mode for the same traffic", async () => {
+            const run = async (mode: "shadow" | "on") => {
+                const { cache, clock, results } = setup({
+                    mode,
+                    latestTtlMs: 200
+                })
+                const fee = { method: "eth_gasPrice" }
+                const { upstream } = counter(() => "0x1")
+                for (let i = 0; i < 4; i++) {
+                    await cache.request(fee, upstream)
+                    clock.now += 150
+                }
+                return results.map((r) =>
+                    r
+                        .replace("shadow_match", "hit")
+                        .replace("hit_memory", "hit")
+                )
+            }
+            expect(await run("shadow")).toEqual(await run("on"))
+        })
+
+        it("counts a would-be join as coalesced without moving the join window", async () => {
+            const { cache, clock, results } = setup({ mode: "shadow" })
+            const logs = {
+                method: "eth_getLogs",
+                params: [{ fromBlock: "0x1" }]
+            }
+            const hung = () => new Promise<never>(() => {})
+            void cache.request(logs, hung)
+            clock.now += 200
+            void cache.request(logs, hung)
+            clock.now += 100
+            void cache.request(logs, hung)
+            await Promise.resolve()
+            expect(results).toEqual([
+                "eth_getLogs:miss",
+                "eth_getLogs:shadow_coalesced",
+                "eth_getLogs:miss"
+            ])
+        })
     })
 })

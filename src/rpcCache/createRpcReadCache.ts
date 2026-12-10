@@ -254,22 +254,24 @@ export function createRpcReadCache({
                 return result
             }
 
+            // Shadow always answers from the upstream but changes cache state
+            // only where on mode would: a would-be hit or join stores nothing.
             if (mode === "shadow") {
                 const entry = storable ? readMemory(key) : undefined
-                const ageMs = entry ? now() - entry.storedAt : 0
-                const wouldCoalesce = joinable(key, cacheClass) !== undefined
-                const result = await runShared(key, asked, upstream)
                 if (entry) {
+                    const ageMs = now() - entry.storedAt
+                    const result = await upstream()
                     const matches = stringify(entry.value) === stringify(result)
                     record(method, matches ? "shadow_match" : "shadow_mismatch")
                     if (!matches) {
                         onShadowMismatch?.({ method, ageMs })
                     }
-                } else {
-                    record(method, wouldCoalesce ? "shadow_coalesced" : "miss")
+                    return result
                 }
-                store(key, method, cacheClass, result, asked)
-                return result
+                if (joinable(key, cacheClass)) {
+                    record(method, "shadow_coalesced")
+                    return upstream()
+                }
             }
 
             if (storable) {
