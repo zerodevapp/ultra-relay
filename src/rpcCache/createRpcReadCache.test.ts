@@ -159,6 +159,17 @@ describe("createRpcReadCache", () => {
         expect(results.filter((r) => r.endsWith(":coalesced"))).toHaveLength(1)
     })
 
+    it("does not join a fixed-block read that has been running longer than the window", async () => {
+        const { cache, clock } = setup()
+        const logs = { method: "eth_getLogs", params: [{ fromBlock: "0x1" }] }
+        const hung = cache.request(logs, () => new Promise<never>(() => {}))
+        clock.now += 251
+        const { state, upstream } = counter([["0xlog"]])
+        expect(await cache.request(logs, upstream)).toEqual(["0xlog"])
+        expect(state.calls).toBe(1)
+        void hung
+    })
+
     it("ages an answer from when the upstream was asked, not when it answered", async () => {
         const { cache, clock } = setup()
         const state = { calls: 0 }

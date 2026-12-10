@@ -53,9 +53,9 @@ const isHeadProbe = (): boolean => headProbeStorage.getStore() === true
 const isEmpty = (value: unknown): boolean =>
     value === null || value === undefined || value === "0x"
 
-// A latest-block or fee read joins a running upstream call only this soon
-// after it started (or within its TTL if longer). Joining a call that has hung
-// returns an answer taken before the caller asked.
+// A read joins a running upstream call only this soon after it started (or
+// within the latest or fee TTL if longer). Joining a call that has hung blocks
+// the caller on it and returns an answer taken before the caller asked.
 const MIN_JOIN_WINDOW_MS = 50
 
 export function createRpcReadCache({
@@ -216,8 +216,8 @@ export function createRpcReadCache({
         cacheClass: RpcCacheClass
     ): Promise<unknown> | undefined => {
         const running = inflight.get(key)
-        if (!running || cacheClass === "inflight") {
-            return running?.promise
+        if (!running) {
+            return undefined
         }
         if (cacheClass === "head" && running.generation !== generation) {
             return undefined
