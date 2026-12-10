@@ -25,7 +25,6 @@ import {
     formatTransactionReceipt
 } from "viem"
 import type { AltoConfig } from "../createConfig"
-import { runAsHeadProbe, runAsHeadReader } from "../rpcCache"
 import type { BundleManager } from "./bundleManager"
 import type { Executor } from "./executor"
 import {
@@ -292,24 +291,19 @@ export class ExecutorManager {
                 }
             } else {
                 // Default behavior - watch blocks
-                // The watcher's own polls are the head probe: they always
-                // reach the upstream. Work started from its callback reads
-                // through the cache like any other caller.
-                this.unWatch = runAsHeadProbe(() =>
-                    this.config.publicClient.watchBlocks({
-                        onBlock: async (block) => {
-                            await runAsHeadReader(() => this.handleBlock(block))
-                        },
-                        onError: (error) => {
-                            this.logger.error(
-                                { error },
-                                "block watcher errored, block processing may be delayed"
-                            )
-                        },
-                        includeTransactions: false,
-                        emitMissed: false
-                    })
-                )
+                this.unWatch = this.config.publicClient.watchBlocks({
+                    onBlock: async (block) => {
+                        await this.handleBlock(block)
+                    },
+                    onError: (error) => {
+                        this.logger.error(
+                            { error },
+                            "block watcher errored, block processing may be delayed"
+                        )
+                    },
+                    includeTransactions: false,
+                    emitMissed: false
+                })
                 this.startStaleBlockWatchdog()
             }
 

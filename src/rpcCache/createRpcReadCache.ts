@@ -1,10 +1,7 @@
-import { AsyncLocalStorage } from "node:async_hooks"
-import { stringify } from "viem"
+import { type HttpTransport, createTransport, stringify } from "viem"
 import { type RpcCacheClass, classifyRpcRead } from "./classify"
 
-export type RpcCacheMode = "off" | "shadow" | "on"
-
-export type RpcCacheResult =
+type RpcCacheResult =
     | "hit_memory"
     | "coalesced"
     | "miss"
@@ -13,7 +10,7 @@ export type RpcCacheResult =
     | "shadow_mismatch"
     | "shadow_coalesced"
 
-export type RpcReadCache = {
+type RpcReadCache = {
     request: <T>(
         args: { method: string; params?: unknown },
         upstream: () => Promise<T>
@@ -32,24 +29,6 @@ type Asked = { at: number; generation: number }
 
 type Running = Asked & { promise: Promise<unknown> }
 
-const headProbeStorage = new AsyncLocalStorage<boolean>()
-
-/**
- * Runs `fn` as the chain-head probe: its latest-block reads always reach the
- * upstream and refresh the cache. The block watcher runs under this so a cached
- * block can never hide a new one from it.
- */
-export function runAsHeadProbe<T>(fn: () => T): T {
-    return headProbeStorage.run(true, fn)
-}
-
-/** Leaves the head-probe scope, for work started from a probe callback. */
-export function runAsHeadReader<T>(fn: () => T): T {
-    return headProbeStorage.run(false, fn)
-}
-
-const isHeadProbe = (): boolean => headProbeStorage.getStore() === true
-
 const isEmpty = (value: unknown): boolean =>
     value === null || value === undefined || value === "0x"
 
@@ -61,20 +40,18 @@ const MIN_JOIN_WINDOW_MS = 50
 export function createRpcReadCache({
     mode,
     latestTtlMs,
-    feeTtlMs,
-    maxEntries,
+    feeTtlMs = 1000,
+    maxEntries = 2048,
     onResult,
-    onShadowMismatch,
     now = () => Date.now()
 }: {
-    mode: RpcCacheMode
+    mode: "shadow" | "on"
     /** Longest a head-scoped answer is reused when no new head is observed. */
     latestTtlMs: number
     /** How long a tip suggestion is reused, across blocks. */
-    feeTtlMs: number
-    maxEntries: number
+    feeTtlMs?: number
+    maxEntries?: number
     onResult?: (method: string, result: RpcCacheResult) => void
-    onShadowMismatch?: (info: { method: string; ageMs: number }) => void
     now?: () => number
 }): RpcReadCache {
     const entries = new Map<string, Entry>()
@@ -87,40 +64,29 @@ export function createRpcReadCache({
         onResult?.(method, result)
     }
 
-    // "head": the answer is the chain head; "stale": it is older than the
-    // head; "other": it says nothing about the head.
-    const observeHead = (
-        method: string,
-        value: unknown
-    ): "head" | "stale" | "other" => {
-        let number: bigint | undefined
-        let hash: string | null = null
-        if (method === "eth_getBlockByNumber") {
-            const block = value as { number?: string; hash?: string } | null
-            if (!block?.number) {
-                return "other"
-            }
-            number = BigInt(block.number)
-            hash = block.hash ?? null
-        } else if (method === "eth_blockNumber" && typeof value === "string") {
-            number = BigInt(value)
+    const observeHead = (value: unknown) => {
+        const block =
+            typeof value === "string"
+                ? { number: value }
+                : (value as { number?: string; hash?: string } | null)
+        if (
+            typeof block?.number !== "string" ||
+            !/^0x[0-9a-f]+$/i.test(block.number)
+        ) {
+            return
         }
-        if (number === undefined) {
-            return "other"
-        }
+        const number = BigInt(block.number)
+        const hash = block.hash ?? null
         // A response from a lagging upstream node must not roll the head back
-        // or be stored as the latest block.
+        // or invalidate reads for the current head.
         if (number < headNumber) {
-            return "stale"
+            return
         }
         if (number > headNumber || (hash !== null && hash !== headHash)) {
             generation += 1
             headNumber = number
-            if (hash !== null) {
-                headHash = hash
-            }
+            headHash = hash
         }
-        return "head"
     }
 
     const isFresh = (entry: Entry): boolean => {
@@ -165,7 +131,6 @@ export function createRpcReadCache({
 
     const store = (
         key: string,
-        method: string,
         cacheClass: RpcCacheClass,
         value: unknown,
         // An answer is as old as its request: a slow call does not count as
@@ -173,26 +138,18 @@ export function createRpcReadCache({
         // asked for before a new head was seen belongs to the old head.
         asked: Asked
     ) => {
-        if (cacheClass === "inflight" || cacheClass === "never") {
+        if (cacheClass === "inflight" || isEmpty(value)) {
             return
         }
-        const observed = observeHead(method, value)
-        if (observed === "stale" || isEmpty(value)) {
-            return
-        }
-        if (
-            cacheClass === "head" &&
-            observed === "other" &&
-            asked.generation !== generation
-        ) {
-            return
-        }
-        writeMemory(key, {
+        const entry = {
             value,
             storedAt: asked.at,
-            generation,
+            generation: asked.generation,
             cacheClass
-        })
+        }
+        if (isFresh(entry)) {
+            writeMemory(key, entry)
+        }
     }
 
     const askNow = (): Asked => ({ at: now(), generation })
@@ -219,7 +176,10 @@ export function createRpcReadCache({
         if (!running) {
             return undefined
         }
-        if (cacheClass === "head" && running.generation !== generation) {
+        if (
+            (cacheClass === "head" || cacheClass === "inflight") &&
+            running.generation !== generation
+        ) {
             return undefined
         }
         const ttlMs = cacheClass === "fee" ? feeTtlMs : latestTtlMs
@@ -234,66 +194,69 @@ export function createRpcReadCache({
             { method, params }: { method: string; params?: unknown },
             upstream: () => Promise<T>
         ): Promise<T> => {
-            if (mode === "off") {
-                return upstream()
-            }
             const cacheClass = classifyRpcRead({ method, params })
             if (cacheClass === "never") {
                 record(method, "bypass")
                 return upstream()
             }
-            const key = `${method}:${stringify(params ?? [])}`
-            const storable = cacheClass !== "inflight"
-            const asked = askNow()
-
-            // The head probe always reads the upstream, then refreshes the cache.
-            if (isHeadProbe() && method === "eth_getBlockByNumber") {
+            // Watchers and timed fee refreshes must always see the upstream head.
+            if (cacheClass === "probe") {
                 record(method, "bypass")
                 const result = await upstream()
-                store(key, method, cacheClass, result, asked)
+                observeHead(result)
                 return result
             }
 
+            const key = `${method}:${stringify(params ?? [])}`
+            const entry = readMemory(key)
+
             // Shadow always answers from the upstream but changes cache state
             // only where on mode would: a would-be hit or join stores nothing.
-            if (mode === "shadow") {
-                const entry = storable ? readMemory(key) : undefined
-                if (entry) {
-                    const ageMs = now() - entry.storedAt
-                    const result = await upstream()
-                    const matches = stringify(entry.value) === stringify(result)
-                    record(method, matches ? "shadow_match" : "shadow_mismatch")
-                    if (!matches) {
-                        onShadowMismatch?.({ method, ageMs })
-                    }
-                    return result
-                }
-                if (joinable(key, cacheClass)) {
-                    record(method, "shadow_coalesced")
-                    return upstream()
-                }
+            if (entry && mode === "on") {
+                record(method, "hit_memory")
+                return entry.value as T
             }
-
-            if (storable) {
-                const entry = readMemory(key)
-                if (entry) {
-                    record(method, "hit_memory")
-                    return entry.value as T
-                }
+            if (entry) {
+                const result = await upstream()
+                const matches = stringify(entry.value) === stringify(result)
+                record(method, matches ? "shadow_match" : "shadow_mismatch")
+                return result
             }
 
             const running = joinable(key, cacheClass)
             if (running) {
-                record(method, "coalesced")
-                return running as Promise<T>
+                record(
+                    method,
+                    mode === "shadow" ? "shadow_coalesced" : "coalesced"
+                )
+                return mode === "shadow" ? upstream() : (running as Promise<T>)
             }
 
+            const asked = askNow()
             return runShared(key, asked, async () => {
                 record(method, "miss")
                 const result = await upstream()
-                store(key, method, cacheClass, result, asked)
+                store(key, cacheClass, result, asked)
                 return result
             })
         }
+    }
+}
+
+export function withRpcReadCache(
+    transport: HttpTransport,
+    cache: RpcReadCache
+): HttpTransport {
+    return (options) => {
+        const { config, value } = transport(options)
+        const request = (args: Parameters<typeof config.request>[0]) =>
+            cache.request(args, () => config.request(args))
+        return createTransport(
+            {
+                ...config,
+                request: request as typeof config.request
+            },
+            value
+        )
     }
 }

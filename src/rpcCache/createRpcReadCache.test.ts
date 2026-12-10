@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { classifyRpcRead } from "./classify"
-import {
-    type RpcCacheResult,
-    createRpcReadCache,
-    runAsHeadProbe,
-    runAsHeadReader
-} from "./createRpcReadCache"
+import { createRpcReadCache } from "./createRpcReadCache"
 
 const block = (number: number, hash = `0xhash${number}`) => ({
     number: `0x${number.toString(16)}`,
@@ -17,24 +12,21 @@ const setup = ({
     latestTtlMs = 250,
     maxEntries = 100
 }: {
-    mode?: "off" | "shadow" | "on"
+    mode?: "shadow" | "on"
     latestTtlMs?: number
     maxEntries?: number
 } = {}) => {
     const clock = { now: 1_000_000 }
     const results: string[] = []
-    const mismatches: { method: string; ageMs: number }[] = []
     const cache = createRpcReadCache({
         mode,
         latestTtlMs,
         feeTtlMs: 1000,
         maxEntries,
-        onResult: (method: string, result: RpcCacheResult) =>
-            results.push(`${method}:${result}`),
-        onShadowMismatch: (info) => mismatches.push(info),
+        onResult: (method, result) => results.push(`${method}:${result}`),
         now: () => clock.now
     })
-    return { cache, clock, results, mismatches }
+    return { cache, clock, results }
 }
 
 const counter = <T>(values: T[] | (() => T)) => {
@@ -51,6 +43,7 @@ const counter = <T>(values: T[] | (() => T)) => {
 }
 
 const latest = { method: "eth_getBlockByNumber", params: ["latest", false] }
+const gasPrice = { method: "eth_gasPrice" }
 
 describe("classifyRpcRead", () => {
     it.each([
@@ -63,6 +56,7 @@ describe("classifyRpcRead", () => {
         ["eth_unknownMethod", []],
         ["eth_getBlockByNumber", ["pending", false]],
         ["eth_getCode", ["0xabc", "pending"]],
+        ["eth_getLogs", [{ fromBlock: "latest", toBlock: "pending" }]],
         ["eth_call", [{ to: "0x1" }, "latest"]],
         ["eth_call", [{ to: "0x1" }]],
         ["eth_call", [{ to: "0x1" }, "0x10"]]
@@ -71,10 +65,10 @@ describe("classifyRpcRead", () => {
     })
 
     it.each([
-        ["eth_getBlockByNumber", ["latest", false], "head"],
+        ["eth_getBlockByNumber", ["latest", false], "probe"],
         ["eth_maxPriorityFeePerGas", undefined, "fee"],
         ["eth_gasPrice", [], "head"],
-        ["eth_blockNumber", [], "head"],
+        ["eth_blockNumber", [], "probe"],
         ["eth_getCode", ["0xabc", "latest"], "head"],
         ["eth_getBlockByNumber", ["0x10", false], "inflight"],
         ["eth_getBalance", ["0xabc", "latest"], "inflight"],
@@ -86,28 +80,19 @@ describe("classifyRpcRead", () => {
 })
 
 describe("createRpcReadCache", () => {
-    it("passes everything through when off", async () => {
-        const { cache, results } = setup({ mode: "off" })
-        const { state, upstream } = counter([block(1)])
-        await cache.request(latest, upstream)
-        await cache.request(latest, upstream)
-        expect(state.calls).toBe(2)
-        expect(results).toEqual([])
-    })
-
-    it("reuses the latest block until the ttl passes", async () => {
+    it("reuses head-scoped reads until the ttl passes", async () => {
         const { cache, clock, results } = setup()
-        const { state, upstream } = counter([block(1), block(2)])
-        expect(await cache.request(latest, upstream)).toEqual(block(1))
+        const { state, upstream } = counter(["0x1", "0x2"])
+        expect(await cache.request(gasPrice, upstream)).toBe("0x1")
         clock.now += 249
-        expect(await cache.request(latest, upstream)).toEqual(block(1))
+        expect(await cache.request(gasPrice, upstream)).toBe("0x1")
         clock.now += 2
-        expect(await cache.request(latest, upstream)).toEqual(block(2))
+        expect(await cache.request(gasPrice, upstream)).toBe("0x2")
         expect(state.calls).toBe(2)
         expect(results).toEqual([
-            "eth_getBlockByNumber:miss",
-            "eth_getBlockByNumber:hit_memory",
-            "eth_getBlockByNumber:miss"
+            "eth_gasPrice:miss",
+            "eth_gasPrice:hit_memory",
+            "eth_gasPrice:miss"
         ])
     })
 
@@ -124,7 +109,7 @@ describe("createRpcReadCache", () => {
             return block(7)
         }
         const pending = Array.from({ length: 5 }, () =>
-            cache.request(latest, upstream)
+            cache.request(gasPrice, upstream)
         )
         release(undefined)
         expect(await Promise.all(pending)).toEqual(
@@ -144,10 +129,10 @@ describe("createRpcReadCache", () => {
             await new Promise((resolve) => releases.push(resolve))
             return answer
         }
-        const first = cache.request(latest, upstream)
+        const first = cache.request(gasPrice, upstream)
         clock.now += 251
-        const late = cache.request(latest, upstream)
-        const joiner = cache.request(latest, upstream)
+        const late = cache.request(gasPrice, upstream)
+        const joiner = cache.request(gasPrice, upstream)
         await Promise.resolve()
         for (const release of releases) {
             release(undefined)
@@ -178,10 +163,26 @@ describe("createRpcReadCache", () => {
             clock.now += 200
             return block(7)
         }
-        await cache.request(latest, upstream)
+        await cache.request(gasPrice, upstream)
         clock.now += 60
-        await cache.request(latest, upstream)
+        await cache.request(gasPrice, upstream)
         expect(state.calls).toBe(2)
+    })
+
+    it("does not replace a fresh answer when an expired request finishes late", async () => {
+        const { cache, clock } = setup()
+        const releases: ((value: string) => void)[] = []
+        const delayed = cache.request(
+            gasPrice,
+            () => new Promise<string>((resolve) => releases.push(resolve))
+        )
+        clock.now += 251
+        const fresh = counter(["0x2", "0x3"])
+        expect(await cache.request(gasPrice, fresh.upstream)).toBe("0x2")
+        releases[0]("0x1")
+        await delayed
+        expect(await cache.request(gasPrice, fresh.upstream)).toBe("0x2")
+        expect(fresh.state.calls).toBe(1)
     })
 
     it("never shares or stores a send", async () => {
@@ -214,20 +215,20 @@ describe("createRpcReadCache", () => {
         expect(state.calls).toBe(2)
     })
 
-    it("drops head-scoped answers when a new block is observed", async () => {
+    it("always reads the latest block upstream and drops old head-scoped answers", async () => {
         const { cache } = setup({ latestTtlMs: 10_000 })
         const fee = { method: "eth_gasPrice" }
         const fees = counter(["0x1", "0x2"])
         const blocks = counter([block(1), block(2)])
 
-        await cache.request(latest, blocks.upstream)
+        expect(await cache.request(latest, blocks.upstream)).toEqual(block(1))
         expect(await cache.request(fee, fees.upstream)).toBe("0x1")
         expect(await cache.request(fee, fees.upstream)).toBe("0x1")
         expect(fees.state.calls).toBe(1)
 
-        // The watcher sees block 2.
-        await runAsHeadProbe(() => cache.request(latest, blocks.upstream))
+        expect(await cache.request(latest, blocks.upstream)).toEqual(block(2))
         expect(await cache.request(fee, fees.upstream)).toBe("0x2")
+        expect(blocks.state.calls).toBe(2)
         expect(fees.state.calls).toBe(2)
     })
 
@@ -283,7 +284,7 @@ describe("createRpcReadCache", () => {
 
         await cache.request(latest, blocks.upstream)
         expect(await cache.request(tip, tips.upstream)).toBe("0x1")
-        await runAsHeadProbe(() => cache.request(latest, blocks.upstream))
+        await cache.request(latest, blocks.upstream)
         clock.now += 1000
         expect(await cache.request(tip, tips.upstream)).toBe("0x1")
         expect(tips.state.calls).toBe(1)
@@ -293,36 +294,15 @@ describe("createRpcReadCache", () => {
         expect(tips.state.calls).toBe(2)
     })
 
-    it("always sends the head probe upstream and serves its block to readers", async () => {
+    it("does not roll the head back on a response older than the head", async () => {
         const { cache } = setup({ latestTtlMs: 10_000 })
-        const blocks = counter([block(1), block(2), block(3)])
-        await cache.request(latest, blocks.upstream)
-
-        const probed = await runAsHeadProbe(() =>
-            cache.request(latest, blocks.upstream)
-        )
-        expect(probed).toEqual(block(2))
-        expect(blocks.state.calls).toBe(2)
-
-        // handleBlock runs from the probe's callback as a reader.
-        const read = await runAsHeadProbe(() =>
-            runAsHeadReader(() => cache.request(latest, blocks.upstream))
-        )
-        expect(read).toEqual(block(2))
-        expect(blocks.state.calls).toBe(2)
-    })
-
-    it("does not store or roll back to a block older than the head", async () => {
-        const { cache } = setup({ latestTtlMs: 10_000 })
-        const fresh = counter([block(5)])
-        await cache.request(latest, fresh.upstream)
-
-        const lagging = counter([block(4)])
-        await runAsHeadProbe(() => cache.request(latest, lagging.upstream))
-
-        const reader = counter([block(9)])
-        expect(await cache.request(latest, reader.upstream)).toEqual(block(5))
-        expect(reader.state.calls).toBe(0)
+        const fees = counter(["0x1", "0x2"])
+        await cache.request(latest, counter([block(5)]).upstream)
+        await cache.request(gasPrice, fees.upstream)
+        await cache.request(latest, counter([block(4)]).upstream)
+        await cache.request(latest, counter([block(5)]).upstream)
+        expect(await cache.request(gasPrice, fees.upstream)).toBe("0x1")
+        expect(fees.state.calls).toBe(1)
     })
 
     it("treats a new hash at the same height as a new head", async () => {
@@ -331,9 +311,7 @@ describe("createRpcReadCache", () => {
         const fees = counter(["0x1", "0x2"])
         await cache.request(latest, counter([block(5, "0xa")]).upstream)
         await cache.request(fee, fees.upstream)
-        await runAsHeadProbe(() =>
-            cache.request(latest, counter([block(5, "0xb")]).upstream)
-        )
+        await cache.request(latest, counter([block(5, "0xb")]).upstream)
         expect(await cache.request(fee, fees.upstream)).toBe("0x2")
     })
 
@@ -347,10 +325,10 @@ describe("createRpcReadCache", () => {
             }
             return block(1)
         }
-        await expect(cache.request(latest, upstream)).rejects.toThrow(
+        await expect(cache.request(gasPrice, upstream)).rejects.toThrow(
             "upstream failed"
         )
-        expect(await cache.request(latest, upstream)).toEqual(block(1))
+        expect(await cache.request(gasPrice, upstream)).toEqual(block(1))
         expect(state.calls).toBe(2)
     })
 
@@ -410,23 +388,20 @@ describe("createRpcReadCache", () => {
 
     describe("shadow mode", () => {
         it("always calls the upstream and reports what a hit would have returned", async () => {
-            const { cache, results, mismatches, clock } = setup({
+            const { cache, results, clock } = setup({
                 mode: "shadow"
             })
-            const { state, upstream } = counter([block(1), block(1), block(2)])
-            await cache.request(latest, upstream)
-            await cache.request(latest, upstream)
+            const { state, upstream } = counter(["0x1", "0x1", "0x2"])
+            await cache.request(gasPrice, upstream)
+            await cache.request(gasPrice, upstream)
             clock.now += 100
-            const third = await cache.request(latest, upstream)
-            expect(third).toEqual(block(2))
+            const third = await cache.request(gasPrice, upstream)
+            expect(third).toBe("0x2")
             expect(state.calls).toBe(3)
             expect(results).toEqual([
-                "eth_getBlockByNumber:miss",
-                "eth_getBlockByNumber:shadow_match",
-                "eth_getBlockByNumber:shadow_mismatch"
-            ])
-            expect(mismatches).toEqual([
-                { method: "eth_getBlockByNumber", ageMs: 100 }
+                "eth_gasPrice:miss",
+                "eth_gasPrice:shadow_match",
+                "eth_gasPrice:shadow_mismatch"
             ])
         })
 

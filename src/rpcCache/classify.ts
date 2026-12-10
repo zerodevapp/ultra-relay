@@ -1,4 +1,10 @@
-export type RpcCacheClass = "immutable" | "head" | "fee" | "inflight" | "never"
+export type RpcCacheClass =
+    | "immutable"
+    | "probe"
+    | "head"
+    | "fee"
+    | "inflight"
+    | "never"
 
 const isLatest = (tag: unknown): boolean =>
     tag === undefined || tag === "latest"
@@ -10,6 +16,7 @@ const hasPendingTag = (params: unknown): boolean =>
  * Decides how one upstream read may be shared.
  *
  * - immutable: the answer never changes.
+ * - probe: reach the upstream to advance the head used by the cache.
  * - head: the answer is valid until the chain head advances.
  * - fee: the node's tip suggestion, reused for a fixed time across blocks. In
  *   production it differed from the previous answer in 0.8% of reuses at 1 s.
@@ -38,6 +45,8 @@ export function classifyRpcRead({
             return "immutable"
 
         case "eth_blockNumber":
+            return "probe"
+
         case "eth_gasPrice":
         case "eth_blobBaseFee":
             return "head"
@@ -46,7 +55,7 @@ export function classifyRpcRead({
             return "fee"
 
         case "eth_getBlockByNumber":
-            return args[0] === "latest" ? "head" : "inflight"
+            return args[0] === "latest" ? "probe" : "inflight"
 
         case "eth_feeHistory":
             return args[1] === "latest" ? "head" : "inflight"
@@ -58,9 +67,16 @@ export function classifyRpcRead({
                 : "inflight"
 
         case "eth_getBalance":
-        case "eth_getLogs":
         case "eth_getBlockByHash":
             return "inflight"
+
+        case "eth_getLogs": {
+            const [filter] = args
+            return filter?.fromBlock === "pending" ||
+                filter?.toBlock === "pending"
+                ? "never"
+                : "inflight"
+        }
 
         default:
             return "never"

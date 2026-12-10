@@ -23,7 +23,10 @@ import { type AltoConfig, createConfig } from "../createConfig"
 import { syncShouldThrow } from "../executor/sendTransactionSync"
 import { getSenderManager } from "../executor/senderManager/index"
 import { UtilityWalletMonitor } from "../executor/utilityWalletMonitor"
-import { type RpcCacheResult, createRpcReadCache } from "../rpcCache"
+import {
+    createRpcReadCache,
+    withRpcReadCache
+} from "../rpcCache/createRpcReadCache"
 import type { IOptionsInput } from "./config"
 import { customTransport, getRpcFetchOptions } from "./customTransport"
 import { deploySimulationsContract } from "./deploySimulationsContract"
@@ -181,13 +184,8 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
         }
     }
 
-    // Only the read client shares upstream calls. Wallet clients send
-    // transactions and always reach the upstream.
-    // Metrics are created after the clients, so the counter is bound later.
-    const rpcCacheMetrics: {
-        record?: (method: string, result: RpcCacheResult) => void
-    } = {}
-    const rpcCacheLogger = logger.child({ module: "rpc_cache" })
+    const registry = new Registry()
+    const metrics = createMetrics(registry)
     const rpcCache =
         args.rpcCacheMode === "off"
             ? undefined
@@ -196,28 +194,21 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
                   // Default to the block watcher's polling interval.
                   latestTtlMs:
                       args.rpcCacheLatestTtl ?? Math.floor(args.blockTime / 4),
-                  feeTtlMs: args.rpcCacheFeeTtl,
-                  maxEntries: args.rpcCacheMaxEntries,
                   onResult: (method, result) =>
-                      rpcCacheMetrics.record?.(method, result),
-                  onShadowMismatch: ({ method, ageMs }) =>
-                      rpcCacheLogger.info(
-                          { method, ageMs },
-                          "rpc cache shadow mismatch"
-                      )
+                      metrics.rpcCacheRequests.labels(method, result).inc()
               })
 
+    const readTransport = customTransport(args.rpcUrl, {
+        logger: logger.child(
+            { module: "public_client" },
+            { level: args.publicClientLogLevel || args.logLevel }
+        ),
+        fetchOptions
+    })
     let publicClient = createPublicClient({
-        transport: customTransport(args.rpcUrl, {
-            logger: logger.child(
-                { module: "public_client" },
-                {
-                    level: args.publicClientLogLevel || args.logLevel
-                }
-            ),
-            fetchOptions,
-            rpcCache
-        }),
+        transport: rpcCache
+            ? withRpcReadCache(readTransport, rpcCache)
+            : readTransport,
         pollingInterval: args.blockTime / 4,
         chain
     })
@@ -306,10 +297,6 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
 
     await gasPriceManager.init()
 
-    const registry = new Registry()
-    const metrics = createMetrics(registry)
-    rpcCacheMetrics.record = (method, result) =>
-        metrics.rpcCacheRequests.labels(method, result).inc()
     startEventLoopMonitorIfEnabled({ config, registry })
 
     await preFlightChecks(config)
