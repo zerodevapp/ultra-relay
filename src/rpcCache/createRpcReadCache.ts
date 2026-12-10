@@ -210,18 +210,16 @@ export function createRpcReadCache({
             const key = `${method}:${stringify(params ?? [])}`
             const entry = readMemory(key)
 
-            // Shadow always answers from the upstream but changes cache state
-            // only where on mode would: a would-be hit or join stores nothing.
             if (entry && mode === "on") {
                 record(method, "hit_memory")
                 return entry.value as T
             }
             if (entry) {
+                // Compare with the live reply without refreshing the cache entry.
                 let result: T
                 try {
                     result = await upstream()
                 } catch (error) {
-                    // A cache hit in on mode would have hidden this failure.
                     record(method, "shadow_mismatch")
                     throw error
                 }
