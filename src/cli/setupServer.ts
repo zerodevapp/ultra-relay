@@ -375,6 +375,7 @@ export const setupServer = async ({
         })
 
         // mark all executors as processed
+        senderManager.stopLeasing?.()
         for (const account of senderManager.getActiveWallets()) {
             await senderManager.markWalletProcessed(account)
         }

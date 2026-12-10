@@ -110,6 +110,11 @@ export const createRedisSenderManager = async ({
     // Track active wallets for this instance
     const activeWallets = new Set<Account>()
 
+    // Set at shutdown. A bundle that waits for a wallet must not take one
+    // that the shutdown returns: the process would exit with it, and nothing
+    // adds it to the pool again.
+    let stopped = false
+
     logger.info(
         {
             availableKey: walletPool.availableKey,
@@ -119,8 +124,18 @@ export const createRedisSenderManager = async ({
     )
 
     const popWallet = async (): Promise<Account | undefined> => {
+        if (stopped) {
+            return undefined
+        }
+
         const walletAddress = await walletPool.pop()
         if (!walletAddress) {
+            return undefined
+        }
+
+        // The shutdown started while the pop was in flight.
+        if (stopped) {
+            await walletPool.push(walletAddress)
             return undefined
         }
 
@@ -135,8 +150,12 @@ export const createRedisSenderManager = async ({
                 { executor: walletAddress },
                 "popped unknown wallet from pool, returning it"
             )
+            return undefined
         }
 
+        // Added here, with no await after the stopped check, so the shutdown
+        // sees every wallet this instance holds.
+        activeWallets.add(wallet)
         return wallet
     }
 
@@ -156,8 +175,6 @@ export const createRedisSenderManager = async ({
                     await delay(100)
                 }
             }
-
-            activeWallets.add(wallet)
 
             logger.trace(
                 { executor: wallet.address },
@@ -193,6 +210,9 @@ export const createRedisSenderManager = async ({
         },
         getActiveWallets: () => {
             return [...activeWallets]
+        },
+        stopLeasing: () => {
+            stopped = true
         }
     }
 }

@@ -13,7 +13,10 @@ const { sets, calls, state, FakeRedis } = vi.hoisted(() => {
     // Arrays keep insertion order, so "pop" is deterministic in tests.
     const sets = new Map<string, string[]>()
     const calls = { pop: 0, scard: 0 }
-    const state = { failScard: false }
+    const state = {
+        failScard: false,
+        popGate: undefined as Promise<void> | undefined
+    }
 
     const sadd = (key: string, value: string) => {
         const set = sets.get(key) ?? []
@@ -32,9 +35,10 @@ const { sets, calls, state, FakeRedis } = vi.hoisted(() => {
         sadd(key: string, value: string) {
             return Promise.resolve(sadd(key, value))
         }
-        spop(key: string) {
+        async spop(key: string) {
             calls.pop++
-            return Promise.resolve(sets.get(key)?.shift() ?? null)
+            await state.popGate
+            return sets.get(key)?.shift() ?? null
         }
         eval(_script: string, _numKeys: number, ...args: string[]) {
             // ADD_WALLETS_SCRIPT
@@ -87,6 +91,7 @@ const reset = () => {
     calls.pop = 0
     calls.scard = 0
     state.failScard = false
+    state.popGate = undefined
     warn.mockClear()
 }
 
@@ -192,5 +197,58 @@ describe("createRedisSenderManager wallet registration", () => {
         await create()
 
         expect(sets.get(AVAILABLE)).toEqual([wallets[1].address])
+    })
+})
+
+describe("createRedisSenderManager.stopLeasing", () => {
+    beforeEach(() => {
+        reset()
+        vi.useFakeTimers({ toFake: ["setTimeout"] })
+    })
+    afterEach(() => vi.useRealTimers())
+
+    it("does not hand a returned wallet to a waiting getWallet", async () => {
+        const manager = await create()
+        const first = await manager.getWallet()
+        await manager.getWallet()
+        let resolved = false
+        manager.getWallet().then(() => {
+            resolved = true
+        })
+        await flush()
+
+        manager.stopLeasing?.()
+        calls.pop = 0
+        for (const wallet of manager.getActiveWallets()) {
+            await manager.markWalletProcessed(wallet)
+        }
+        await vi.advanceTimersByTimeAsync(500)
+
+        expect(resolved).toBe(false)
+        expect(calls.pop).toBe(0)
+        expect(manager.getActiveWallets()).toEqual([])
+        expect(sets.get(AVAILABLE)).toContain(first.address)
+        expect(sets.get(AVAILABLE)).toHaveLength(2)
+    })
+
+    it("returns a wallet whose pop was in flight when the shutdown started", async () => {
+        const manager = await create()
+        let open = () => {}
+        state.popGate = new Promise<void>((r) => {
+            open = r
+        })
+        let resolved = false
+        manager.getWallet().then(() => {
+            resolved = true
+        })
+        await flush()
+
+        manager.stopLeasing?.()
+        open()
+        await vi.advanceTimersByTimeAsync(500)
+
+        expect(resolved).toBe(false)
+        expect(manager.getActiveWallets()).toEqual([])
+        expect(sets.get(AVAILABLE)).toHaveLength(2)
     })
 })

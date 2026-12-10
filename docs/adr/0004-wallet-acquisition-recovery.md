@@ -81,9 +81,9 @@ Consequences:
 - **A hard crash loses the wallets the instance held.** Nothing returns them,
   and a restart does not add them again. To recover, stop every instance of
   the chain, delete the `wallet-pool` keys of the chain, and start again. A
-  clean shutdown returns the wallets it holds, but a bundle that waits for a
-  wallet can take one during the shutdown, and that wallet is lost the same
-  way. Alert on the pool size.
+  clean shutdown is not affected: it stops the leasing first, so a bundle
+  that waits for a wallet cannot take one that the shutdown returns, and then
+  it returns the wallets it holds. Alert on the pool size.
 - **Replacing the executor keys** needs a bump of `WALLET_POOL_KEY_VERSION`,
   or the old addresses stay in the pool and every pop of one costs 100 ms.
 - **Upgrade from the list.** There is no migration code. In the deploy that
