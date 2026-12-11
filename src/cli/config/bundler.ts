@@ -235,6 +235,8 @@ export const serverArgsSchema = z.object({
 
 export const rpcArgsSchema = z.object({
     "rpc-url": z.string().url(),
+    "rpc-cache-mode": z.enum(["off", "shadow", "on"]).default("off"),
+    "rpc-cache-latest-ttl": z.number().int().min(0).optional(),
     "rpc-basic-auth-username": z.string().optional(),
     "rpc-basic-auth-password": z.string().optional(),
     "send-transaction-rpc-url": z.string().url().optional(),

@@ -23,6 +23,10 @@ import { type AltoConfig, createConfig } from "../createConfig"
 import { syncShouldThrow } from "../executor/sendTransactionSync"
 import { getSenderManager } from "../executor/senderManager/index"
 import { UtilityWalletMonitor } from "../executor/utilityWalletMonitor"
+import {
+    createRpcReadCache,
+    withRpcReadCache
+} from "../rpcCache/createRpcReadCache"
 import type { IOptionsInput } from "./config"
 import { customTransport, getRpcFetchOptions } from "./customTransport"
 import { deploySimulationsContract } from "./deploySimulationsContract"
@@ -180,16 +184,31 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
         }
     }
 
+    const registry = new Registry()
+    const metrics = createMetrics(registry)
+    const rpcCache =
+        args.rpcCacheMode === "off"
+            ? undefined
+            : createRpcReadCache({
+                  mode: args.rpcCacheMode,
+                  // Default to the block watcher's polling interval.
+                  latestTtlMs:
+                      args.rpcCacheLatestTtl ?? Math.floor(args.blockTime / 4),
+                  onResult: (method, result) =>
+                      metrics.rpcCacheRequests.labels(method, result).inc()
+              })
+
+    const readTransport = customTransport(args.rpcUrl, {
+        logger: logger.child(
+            { module: "public_client" },
+            { level: args.publicClientLogLevel || args.logLevel }
+        ),
+        fetchOptions
+    })
     let publicClient = createPublicClient({
-        transport: customTransport(args.rpcUrl, {
-            logger: logger.child(
-                { module: "public_client" },
-                {
-                    level: args.publicClientLogLevel || args.logLevel
-                }
-            ),
-            fetchOptions
-        }),
+        transport: rpcCache
+            ? withRpcReadCache(readTransport, rpcCache)
+            : readTransport,
         pollingInterval: args.blockTime / 4,
         chain
     })
@@ -278,8 +297,6 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
 
     await gasPriceManager.init()
 
-    const registry = new Registry()
-    const metrics = createMetrics(registry)
     startEventLoopMonitorIfEnabled({ config, registry })
 
     await preFlightChecks(config)

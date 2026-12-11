@@ -642,6 +642,20 @@ export const rpcOptions: CliCommandOptions<IRpcArgsInput> = {
         alias: "r",
         require: true
     },
+    "rpc-cache-mode": {
+        description:
+            "Sharing of upstream RPC reads: off, shadow (measure and compare, upstream still called) or on",
+        type: "string",
+        choices: ["off", "shadow", "on"],
+        require: false,
+        default: "off"
+    },
+    "rpc-cache-latest-ttl": {
+        description:
+            "Longest a read at the latest block is reused when no new block is observed, in milliseconds. Defaults to a quarter of block-time",
+        type: "number",
+        require: false
+    },
     "rpc-basic-auth-username": {
         description: "Username for basic auth on RPC requests",
         type: "string",
