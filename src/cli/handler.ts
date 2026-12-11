@@ -24,7 +24,13 @@ import { syncShouldThrow } from "../executor/sendTransactionSync"
 import { getSenderManager } from "../executor/senderManager/index"
 import { UtilityWalletMonitor } from "../executor/utilityWalletMonitor"
 import type { IOptionsInput } from "./config"
-import { customTransport, getRpcFetchOptions } from "./customTransport"
+import {
+    type RpcRequest,
+    customTransport,
+    getRpcFetchOptions,
+    isValidationCall,
+    withValidationFallback
+} from "./customTransport"
 import { deploySimulationsContract } from "./deploySimulationsContract"
 import { parseArgs } from "./parseArgs"
 import { setupServer } from "./setupServer"
@@ -180,16 +186,52 @@ export async function bundlerHandler(args_: IOptionsInput): Promise<void> {
         }
     }
 
+    const publicClientLogger = logger.child(
+        { module: "public_client" },
+        { level: args.publicClientLogLevel || args.logLevel }
+    )
+    const fallbackUrl = args.validationFallbackRpcUrl
+    const usesFallback = !!fallbackUrl && fallbackUrl !== args.rpcUrl
+    const matchesValidation = (request: RpcRequest) =>
+        isValidationCall(
+            request,
+            args.entrypoints,
+            args.pimlicoSimulationContract
+        )
+    let publicTransport = customTransport(args.rpcUrl, {
+        logger: publicClientLogger,
+        fetchOptions,
+        boundCallResponse: usesFallback ? matchesValidation : undefined
+    })
+    if (usesFallback) {
+        const secondary = customTransport(fallbackUrl, {
+            logger: publicClientLogger,
+            fetchOptions: getRpcFetchOptions({ rpcUrl: fallbackUrl }),
+            boundCallResponse: matchesValidation,
+            redactErrorUrl: true
+        })
+        const fallbackChainId = await createPublicClient({
+            transport: secondary
+        })
+            .getChainId()
+            .catch(() => {
+                throw new Error(
+                    "Could not verify chain ID for validation fallback RPC"
+                )
+            })
+        if (fallbackChainId !== chainId) {
+            throw new Error(
+                "Validation fallback RPC returned a different chain ID"
+            )
+        }
+        publicTransport = withValidationFallback(
+            publicTransport,
+            secondary,
+            matchesValidation
+        )
+    }
     let publicClient = createPublicClient({
-        transport: customTransport(args.rpcUrl, {
-            logger: logger.child(
-                { module: "public_client" },
-                {
-                    level: args.publicClientLogLevel || args.logLevel
-                }
-            ),
-            fetchOptions
-        }),
+        transport: publicTransport,
         pollingInterval: args.blockTime / 4,
         chain
     })
