@@ -43,6 +43,10 @@ export type SenderManager = {
     lockWallet?: (wallet: Account) => Promise<void>
     markWalletProcessed: (wallet: Account) => Promise<void>
     getActiveWallets: () => Account[]
+    // After this call, getWallet hands out no wallet. It resolves when no
+    // wallet request is in flight. Await it before the shutdown returns the
+    // active wallets.
+    stopLeasing?: () => Promise<void>
 }
 
 export const getSenderManager = async ({

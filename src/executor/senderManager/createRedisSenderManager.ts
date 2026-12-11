@@ -6,36 +6,67 @@ import { getRedisKeys } from "../../cli/config/redisKeys"
 import type { AltoConfig } from "../../createConfig"
 import type { SenderManager } from "../senderManager"
 
-async function createRedisQueue({
+// The pool keeps every address ever registered. Bump this when the executor
+// keys are replaced, otherwise instances keep popping the old addresses. Bump
+// it only with every instance of the chain stopped: instances on different
+// versions use different pools.
+const WALLET_POOL_KEY_VERSION = "v1"
+
+// Registers this instance's wallets. A wallet joins the available set only
+// the first time any instance registers it, so an instance that starts while
+// wallets are leased does not make them available a second time.
+//
+// KEYS[1] = available set, KEYS[2] = registered set
+// ARGV = wallet addresses
+const ADD_WALLETS_SCRIPT = `
+local added = {}
+for _, wallet in ipairs(ARGV) do
+    if redis.call('SADD', KEYS[2], wallet) == 1 then
+        redis.call('SADD', KEYS[1], wallet)
+        table.insert(added, wallet)
+    end
+end
+return added
+`
+
+// Two Redis sets:
+// - available: wallets free to use (pop to acquire, add to release)
+// - registered: every wallet ever registered (stops a leased wallet from
+//   being added again)
+async function createRedisWalletPool({
     redis,
-    name,
+    config,
     entries
 }: {
     redis: Redis
-    name: string
+    config: AltoConfig
     entries: string[]
 }) {
-    const hasElements = await redis.llen(name)
+    const { walletPool } = getRedisKeys(config)
+    const keyPrefix = `${walletPool}:${WALLET_POOL_KEY_VERSION}`
+    const availableKey = `${keyPrefix}:available`
+    const registeredKey = `${keyPrefix}:registered`
 
-    // Ensure queue is populated on startup
-    // Avoids race case where queue is populated twice due to multi (atomic txs)
-    if (hasElements === 0) {
-        const multi = redis.multi()
-        multi.del(name)
-        multi.rpush(name, ...entries)
-        await multi.exec()
-    }
+    const addedWallets = (await redis.eval(
+        ADD_WALLETS_SCRIPT,
+        2,
+        availableKey,
+        registeredKey,
+        ...entries
+    )) as string[]
 
     return {
-        llen: () => redis.llen(name),
-        pop: () => redis.rpop(name),
-        push: (entry: string) => redis.lpush(name, entry)
+        availableKey,
+        addedWallets,
+        size: () => redis.scard(availableKey),
+        pop: () => redis.spop(availableKey),
+        push: (entry: string) => redis.sadd(availableKey, entry)
     }
 }
 
-// The popped address is not one of this instance's keys: another instance
-// shares the queue (e.g. during an executor-key rotation). The address has
-// already been popped and is not pushed back.
+// No longer thrown by the Redis sender manager: an address this instance has
+// no key for is returned to the pool. Kept for the recovery path in
+// ExecutorManager (ADR 0004), which other sender managers may still use.
 export class WalletNotFoundError extends Error {
     readonly address: string
 
@@ -70,43 +101,100 @@ export const createRedisSenderManager = async ({
     )
 
     const redis = new Redis(redisEndpoint)
-    const redisQueueName = getRedisKeys(config).senderManagerQueue
-    const redisQueue = await createRedisQueue({
+    const walletPool = await createRedisWalletPool({
         redis,
-        name: redisQueueName,
+        config,
         entries: wallets.map((w) => w.address)
     })
 
     // Track active wallets for this instance
     const activeWallets = new Set<Account>()
 
+    // Set at shutdown. A bundle that waits for a wallet must not take one
+    // that the shutdown returns: the process would exit with it, and nothing
+    // adds it to the pool again.
+    let stopped = false
+
+    // Pops that have reached Redis but have not finished. The shutdown waits
+    // for them, so a wallet that a pop took is returned before the exit.
+    const popsInFlight = new Set<Promise<unknown>>()
+
+    // The gauge must show the shared pool, not this instance's config.
+    walletPool
+        .size()
+        .then((len) => metrics.walletsAvailable.set(len))
+        .catch(() => {})
+
     logger.info(
-        `Created redis sender manager with queueName: ${redisQueueName}`
+        {
+            availableKey: walletPool.availableKey,
+            addedWallets: walletPool.addedWallets
+        },
+        "Created redis wallet pool"
     )
+
+    const takeWallet = async (): Promise<Account | undefined> => {
+        const walletAddress = await walletPool.pop()
+        if (!walletAddress) {
+            // An instance that waits on an empty pool gets no other gauge
+            // update.
+            metrics.walletsAvailable.set(0)
+            return undefined
+        }
+
+        // The shutdown started while the pop was in flight.
+        if (stopped) {
+            await walletPool.push(walletAddress)
+            return undefined
+        }
+
+        const wallet = wallets.find((w) => w.address === walletAddress)
+
+        // Another instance registered a wallet this instance has no key for
+        // (a deploy that changes the executor keys). Return it, so it is not
+        // lost from the pool.
+        if (!wallet) {
+            await walletPool.push(walletAddress)
+            logger.warn(
+                { executor: walletAddress },
+                "popped unknown wallet from pool, returning it"
+            )
+            return undefined
+        }
+
+        // Added here, with no await after the stopped check, so the shutdown
+        // sees every wallet this instance holds.
+        activeWallets.add(wallet)
+        return wallet
+    }
+
+    const popWallet = (): Promise<Account | undefined> => {
+        if (stopped) {
+            return Promise.resolve(undefined)
+        }
+        const pop = takeWallet()
+        popsInFlight.add(pop)
+        const done = () => popsInFlight.delete(pop)
+        pop.then(done, done)
+        return pop
+    }
+
     return {
         getAllWallets: () => [...wallets],
         getWallet: async () => {
             logger.trace("waiting for wallet ")
 
-            let walletAddress: string | null = null
+            let wallet: Account | undefined
 
-            while (!walletAddress) {
-                walletAddress = await redisQueue.pop()
-                // Only back off when the pool is empty; a successful pop must
-                // return immediately, it sits on the bundling critical path.
-                if (!walletAddress) {
+            while (!wallet) {
+                wallet = await popWallet()
+                // Only back off when the pool is empty or returned an unknown
+                // wallet; a successful pop must return immediately, it sits
+                // on the bundling critical path.
+                if (!wallet) {
                     await delay(100)
                 }
             }
-
-            const wallet = wallets.find((w) => w.address === walletAddress)
-
-            // Only when another instance's keys share the queue.
-            if (!wallet) {
-                throw new WalletNotFoundError(walletAddress)
-            }
-
-            activeWallets.add(wallet)
 
             logger.trace(
                 { executor: wallet.address },
@@ -116,8 +204,8 @@ export const createRedisSenderManager = async ({
             // Metrics only; don't hold the bundle for the round-trip, and a
             // failed read isn't worth surfacing (pop on the same connection
             // just succeeded).
-            redisQueue
-                .llen()
+            walletPool
+                .size()
                 .then((len) => {
                     metrics.walletsAvailable.set(len)
                 })
@@ -126,10 +214,23 @@ export const createRedisSenderManager = async ({
             return wallet
         },
         markWalletProcessed: async (wallet: Account) => {
+            // Forget the wallet first, so a second return that overlaps this
+            // one does not write to Redis again: another instance can take
+            // the wallet between the two writes.
             if (activeWallets.delete(wallet)) {
-                await redisQueue.push(wallet.address)
-                const len = await redisQueue.llen()
-                metrics.walletsAvailable.set(len)
+                try {
+                    await walletPool.push(wallet.address)
+                } catch (err) {
+                    // The wallet stays active, so a later return or the
+                    // shutdown can return it.
+                    activeWallets.add(wallet)
+                    throw err
+                }
+                // Metrics only. A failed read must not fail the return.
+                walletPool
+                    .size()
+                    .then((len) => metrics.walletsAvailable.set(len))
+                    .catch(() => {})
             } else {
                 logger.warn(
                     { executor: wallet.address },
@@ -139,6 +240,10 @@ export const createRedisSenderManager = async ({
         },
         getActiveWallets: () => {
             return [...activeWallets]
+        },
+        stopLeasing: async () => {
+            stopped = true
+            await Promise.allSettled([...popsInFlight])
         }
     }
 }
