@@ -92,6 +92,11 @@ Consequences:
   gauge that stays at 0, and on the time that a bundle waits for a wallet.
 - **Replacing the executor keys** needs a bump of `WALLET_POOL_KEY_VERSION`,
   or the old addresses stay in the pool and every pop of one costs 100 ms.
+  The version is a constant in the code, so a bump applies to every relay
+  that is built from this code, not only to the chain with the new keys.
+  Instances on different versions use different pools, and a wallet that is
+  in both can be leased two times. Thus stop every instance of each chain in
+  horizontal mode before the version with the bump starts.
 - **Upgrade from the list.** There is no migration code. In the deploy that
   makes this upgrade, old instances keep the list and new instances use the
   pool, so one wallet can be leased from both until the old instances exit.
@@ -102,8 +107,11 @@ Consequences:
   retry logic recovers. It ends with the deploy. For a chain with low
   traffic, deploy at a quiet time. For a chain with steady traffic, stop the
   old instances before the new ones start, or accept the collisions.
-- **Rollback to the list** is not safe while new instances run: the old code
-  sees an empty list and seeds it. Stop the new instances first.
+- **Rollback to the list** is not safe while new instances run. The upgrade
+  does not empty the old list: the old instances return their wallets to it
+  when they stop, so it still holds every wallet. An old instance that
+  starts again leases from that list while the new instances lease the same
+  wallets from the pool. Stop the new instances first.
 
 ## Known follow-ups
 
