@@ -115,6 +115,16 @@ export const createRedisSenderManager = async ({
     // adds it to the pool again.
     let stopped = false
 
+    // Pops that have reached Redis but have not finished. The shutdown waits
+    // for them, so a wallet that a pop took is returned before the exit.
+    const popsInFlight = new Set<Promise<unknown>>()
+
+    // The gauge must show the shared pool, not this instance's config.
+    walletPool
+        .size()
+        .then((len) => metrics.walletsAvailable.set(len))
+        .catch(() => {})
+
     logger.info(
         {
             availableKey: walletPool.availableKey,
@@ -123,13 +133,12 @@ export const createRedisSenderManager = async ({
         "Created redis wallet pool"
     )
 
-    const popWallet = async (): Promise<Account | undefined> => {
-        if (stopped) {
-            return undefined
-        }
-
+    const takeWallet = async (): Promise<Account | undefined> => {
         const walletAddress = await walletPool.pop()
         if (!walletAddress) {
+            // An instance that waits on an empty pool gets no other gauge
+            // update.
+            metrics.walletsAvailable.set(0)
             return undefined
         }
 
@@ -157,6 +166,17 @@ export const createRedisSenderManager = async ({
         // sees every wallet this instance holds.
         activeWallets.add(wallet)
         return wallet
+    }
+
+    const popWallet = (): Promise<Account | undefined> => {
+        if (stopped) {
+            return Promise.resolve(undefined)
+        }
+        const pop = takeWallet()
+        popsInFlight.add(pop)
+        const done = () => popsInFlight.delete(pop)
+        pop.then(done, done)
+        return pop
     }
 
     return {
@@ -194,13 +214,23 @@ export const createRedisSenderManager = async ({
             return wallet
         },
         markWalletProcessed: async (wallet: Account) => {
-            if (activeWallets.has(wallet)) {
-                // Redis first: if the write fails, the wallet stays active
-                // and the shutdown path can return it.
-                await walletPool.push(wallet.address)
-                activeWallets.delete(wallet)
-                const len = await walletPool.size()
-                metrics.walletsAvailable.set(len)
+            // Forget the wallet first, so a second return that overlaps this
+            // one does not write to Redis again: another instance can take
+            // the wallet between the two writes.
+            if (activeWallets.delete(wallet)) {
+                try {
+                    await walletPool.push(wallet.address)
+                } catch (err) {
+                    // The wallet stays active, so a later return or the
+                    // shutdown can return it.
+                    activeWallets.add(wallet)
+                    throw err
+                }
+                // Metrics only. A failed read must not fail the return.
+                walletPool
+                    .size()
+                    .then((len) => metrics.walletsAvailable.set(len))
+                    .catch(() => {})
             } else {
                 logger.warn(
                     { executor: wallet.address },
@@ -211,8 +241,9 @@ export const createRedisSenderManager = async ({
         getActiveWallets: () => {
             return [...activeWallets]
         },
-        stopLeasing: () => {
+        stopLeasing: async () => {
             stopped = true
+            await Promise.allSettled([...popsInFlight])
         }
     }
 }

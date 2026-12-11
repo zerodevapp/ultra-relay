@@ -361,7 +361,13 @@ export const setupServer = async ({
 
     server.start()
 
+    let shuttingDown = false
     const gracefulShutdown = async (signal: string) => {
+        // A second signal must not run the shutdown again.
+        if (shuttingDown) {
+            return
+        }
+        shuttingDown = true
         rootLogger.info(`${signal} received, shutting down`)
 
         await server.stop()
@@ -375,9 +381,20 @@ export const setupServer = async ({
         })
 
         // mark all executors as processed
-        senderManager.stopLeasing?.()
+        await senderManager.stopLeasing?.()
         for (const account of senderManager.getActiveWallets()) {
-            await senderManager.markWalletProcessed(account)
+            // One failed return must not keep the other wallets.
+            try {
+                await senderManager.markWalletProcessed(account)
+            } catch (error) {
+                rootLogger.error(
+                    {
+                        executor: account.address,
+                        error: error instanceof Error ? error.stack : error
+                    },
+                    "failed to return executor wallet at shutdown"
+                )
+            }
         }
 
         process.exit(0)

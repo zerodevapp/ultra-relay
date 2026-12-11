@@ -12,10 +12,12 @@ import { createRedisSenderManager } from "./createRedisSenderManager"
 const { sets, calls, state, FakeRedis } = vi.hoisted(() => {
     // Arrays keep insertion order, so "pop" is deterministic in tests.
     const sets = new Map<string, string[]>()
-    const calls = { pop: 0, scard: 0 }
+    const calls = { pop: 0, scard: 0, push: 0 }
     const state = {
         failScard: false,
-        popGate: undefined as Promise<void> | undefined
+        popGate: undefined as Promise<void> | undefined,
+        pushGate: undefined as Promise<void> | undefined,
+        failPush: false
     }
 
     const sadd = (key: string, value: string) => {
@@ -32,8 +34,11 @@ const { sets, calls, state, FakeRedis } = vi.hoisted(() => {
             if (state.failScard) return Promise.reject(new Error("scard boom"))
             return Promise.resolve(sets.get(key)?.length ?? 0)
         }
-        sadd(key: string, value: string) {
-            return Promise.resolve(sadd(key, value))
+        async sadd(key: string, value: string) {
+            calls.push++
+            await state.pushGate
+            if (state.failPush) throw new Error("sadd boom")
+            return sadd(key, value)
         }
         async spop(key: string) {
             calls.pop++
@@ -77,9 +82,10 @@ const configWith = (keys: { address: string }[]) =>
         getLogger: () => logger
     }) as unknown as AltoConfig
 const config = configWith(wallets)
+const gauge = vi.fn()
 const metrics = {
     walletsTotal: { set() {} },
-    walletsAvailable: { set() {} }
+    walletsAvailable: { set: gauge }
 } as never
 
 const flush = () => new Promise<void>((r) => queueMicrotask(r))
@@ -92,6 +98,10 @@ const reset = () => {
     calls.scard = 0
     state.failScard = false
     state.popGate = undefined
+    state.pushGate = undefined
+    state.failPush = false
+    calls.push = 0
+    gauge.mockClear()
     warn.mockClear()
 }
 
@@ -217,7 +227,7 @@ describe("createRedisSenderManager.stopLeasing", () => {
         })
         await flush()
 
-        manager.stopLeasing?.()
+        await manager.stopLeasing?.()
         calls.pop = 0
         for (const wallet of manager.getActiveWallets()) {
             await manager.markWalletProcessed(wallet)
@@ -231,24 +241,97 @@ describe("createRedisSenderManager.stopLeasing", () => {
         expect(sets.get(AVAILABLE)).toHaveLength(2)
     })
 
-    it("returns a wallet whose pop was in flight when the shutdown started", async () => {
+    it("waits for a pop in flight and returns its wallet before it resolves", async () => {
         const manager = await create()
         let open = () => {}
         state.popGate = new Promise<void>((r) => {
             open = r
         })
-        let resolved = false
-        manager.getWallet().then(() => {
-            resolved = true
-        })
+        manager.getWallet()
         await flush()
 
-        manager.stopLeasing?.()
-        open()
-        await vi.advanceTimersByTimeAsync(500)
+        let stopped = false
+        const stopping = manager.stopLeasing?.()?.then(() => {
+            stopped = true
+        })
+        await flush()
+        // The pop took a wallet in Redis; the shutdown must not go on yet.
+        expect(stopped).toBe(false)
 
-        expect(resolved).toBe(false)
+        open()
+        await stopping
+        // No timer ran: the wallet is back when stopLeasing resolves.
         expect(manager.getActiveWallets()).toEqual([])
         expect(sets.get(AVAILABLE)).toHaveLength(2)
+    })
+})
+
+describe("createRedisSenderManager.markWalletProcessed", () => {
+    beforeEach(reset)
+
+    it("keeps the wallet active when the Redis write fails", async () => {
+        const manager = await create()
+        const wallet = await manager.getWallet()
+
+        state.failPush = true
+        await expect(manager.markWalletProcessed(wallet)).rejects.toThrow(
+            "sadd boom"
+        )
+        expect(manager.getActiveWallets()).toEqual([wallet])
+
+        state.failPush = false
+        await manager.markWalletProcessed(wallet)
+        expect(manager.getActiveWallets()).toEqual([])
+        expect(sets.get(AVAILABLE)).toContain(wallet.address)
+    })
+
+    it("writes one time when two returns of one wallet overlap", async () => {
+        const manager = await create()
+        const wallet = await manager.getWallet()
+        let open = () => {}
+        state.pushGate = new Promise<void>((r) => {
+            open = r
+        })
+        calls.push = 0
+
+        const both = Promise.all([
+            manager.markWalletProcessed(wallet),
+            manager.markWalletProcessed(wallet)
+        ])
+        open()
+        await both
+
+        expect(calls.push).toBe(1)
+    })
+
+    it("does not fail the return when the metrics read fails", async () => {
+        const manager = await create()
+        const wallet = await manager.getWallet()
+        state.failScard = true
+
+        await manager.markWalletProcessed(wallet)
+        await flush()
+
+        expect(sets.get(AVAILABLE)).toContain(wallet.address)
+    })
+})
+
+describe("createRedisSenderManager wallet gauge", () => {
+    beforeEach(() => {
+        reset()
+        vi.useFakeTimers({ toFake: ["setTimeout"] })
+    })
+    afterEach(() => vi.useRealTimers())
+
+    it("shows 0 while an instance waits on an empty pool", async () => {
+        const manager = await create()
+        await manager.getWallet()
+        await manager.getWallet()
+        gauge.mockClear()
+
+        manager.getWallet()
+        await flush()
+
+        expect(gauge).toHaveBeenLastCalledWith(0)
     })
 })

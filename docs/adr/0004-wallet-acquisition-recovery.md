@@ -81,16 +81,27 @@ Consequences:
 - **A hard crash loses the wallets the instance held.** Nothing returns them,
   and a restart does not add them again. To recover, stop every instance of
   the chain, delete the `wallet-pool` keys of the chain, and start again. A
-  clean shutdown is not affected: it stops the leasing first, so a bundle
-  that waits for a wallet cannot take one that the shutdown returns, and then
-  it returns the wallets it holds. Alert on the pool size.
+  clean shutdown stops the leasing first, waits for the wallet requests that
+  are in flight, and then returns each wallet it holds. A return that fails
+  (Redis is not available) is logged and the other wallets are still
+  returned; the wallet of the failed return is lost the same way.
+- **The gauge `walletsAvailable`** shows the shared pool. An instance that
+  waits on an empty pool sets it to 0. No metric shows the number of
+  registered wallets yet, so a lost wallet is visible only as a pool that is
+  smaller than the wallet count when no bundle is in flight. Alert on a
+  gauge that stays at 0, and on the time that a bundle waits for a wallet.
 - **Replacing the executor keys** needs a bump of `WALLET_POOL_KEY_VERSION`,
   or the old addresses stay in the pool and every pop of one costs 100 ms.
 - **Upgrade from the list.** There is no migration code. In the deploy that
   makes this upgrade, old instances keep the list and new instances use the
   pool, so one wallet can be leased from both until the old instances exit.
-  This is the same exposure as each start before this change, and it ends
-  with the deploy. Deploy at a quiet time and check the pool size afterwards.
+  Before this change a double lease needed an empty list at the moment an
+  instance started. In this one deploy it can occur for the full time that
+  old and new instances run together, and the number of collisions increases
+  with the traffic. A collision delays a bundle and can increase a fee; the
+  retry logic recovers. It ends with the deploy. For a chain with low
+  traffic, deploy at a quiet time. For a chain with steady traffic, stop the
+  old instances before the new ones start, or accept the collisions.
 - **Rollback to the list** is not safe while new instances run: the old code
   sees an empty list and seeds it. Stop the new instances first.
 
