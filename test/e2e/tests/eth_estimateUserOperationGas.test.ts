@@ -6,7 +6,9 @@ import {
     type Hex,
     RpcRequestError,
     createPublicClient,
+    createTestClient,
     getContract,
+    parseEther,
     zeroAddress
 } from "viem"
 import {
@@ -356,6 +358,51 @@ describe.each([
                 )
             ).toBe(true)
             expect(rpcError.data).toEqual({ faultOrigin: "account_execution" })
+        })
+
+        test("Paid userOp whose call sends more ETH than the sender holds returns the balance hint", async () => {
+            const smartAccountClient = await getSmartAccountClient({
+                entryPointVersion,
+                anvilRpc,
+                altoRpc,
+                fundAccount: false
+            })
+
+            await createTestClient({
+                mode: "anvil",
+                transport: http(anvilRpc)
+            }).setBalance({
+                address: smartAccountClient.account.address,
+                value: parseEther("0.5")
+            })
+
+            const error = await smartAccountClient
+                .estimateUserOperationGas({
+                    calls: [
+                        {
+                            to: privateKeyToAddress(generatePrivateKey()),
+                            value: parseEther("1"),
+                            data: "0x"
+                        }
+                    ]
+                })
+                .catch((err: unknown) => err)
+
+            const rpcRequestError = (error as BaseError).walk(
+                (err) => err instanceof RpcRequestError
+            )
+            const rpcError = (rpcRequestError as RpcRequestError)
+                .cause as unknown as {
+                code: number
+                message: string
+                data?: unknown
+            }
+
+            expect(rpcError.code).toBe(-32521)
+            expect(rpcError.message).toBe(
+                "UserOperation reverted during simulation with reason: 0x; possibly insufficient sender balance"
+            )
+            expect(rpcError.data).toBeUndefined()
         })
 
         test("Should validate eip7702Auth", async () => {
