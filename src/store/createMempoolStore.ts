@@ -2,7 +2,7 @@ import type { HexData32, UserOpInfo, UserOperation } from "@alto/types"
 import type { Metrics } from "@alto/utils"
 import type { Logger } from "@alto/utils"
 import * as sentry from "@sentry/node"
-import type { Address } from "viem"
+import { type Address, toHex } from "viem"
 import type {
     EntryPointUserOpHashParam,
     EntryPointUserOpInfoParam,
@@ -13,10 +13,31 @@ import type {
 } from "."
 import { getRedisStorePrefix } from "../cli/config/redisKeys"
 import type { AltoConfig } from "../createConfig"
+import { getNonceKeyAndSequence } from "../utils/userop"
 import { createMemoryOutstandingQueue } from "./createMemoryOutstandingStore"
 import { createRedisOutstandingQueue } from "./createRedisOutstandingStore"
 import { createRedisStore } from "./createRedisStore"
 import { createMemoryStore } from "./createStore"
+
+// A processing entry outlives its owner when that instance dies mid-bundle or
+// loses track of the op, and then blocks its sender-nonce with AA25 and an
+// identical resend with "Already known". The bound is generous because a live
+// op can sit in processing while it waits for a free executor wallet, and that
+// wait has no limit (the Nov 2 incident had 30 minutes of wallet starvation).
+export const STALE_PROCESSING_MS = 2 * 60 * 60 * 1000
+
+// A submitted entry holds a pending transaction's nonce lock. Bundle tracking
+// lives in the sending instance's memory, so an instance that shuts down
+// before its bundle lands leaves the entry behind. A stuck bundle is rotated
+// to a fresh wallet after max-stuck-attempts-before-rotation attempts, and the
+// rotation re-adds the entry and restarts its clock, so a live entry should
+// not reach this age.
+export const STALE_SUBMITTED_MS = 24 * 60 * 60 * 1000
+
+// Bounds every command on a store's connection, so a connection that stops
+// answering fails the write (logged below) instead of hanging the bundle
+// builder or the executor.
+export const REDIS_COMMAND_TIMEOUT_MS = 5000
 
 export const createMempoolStore = ({
     config,
@@ -63,13 +84,17 @@ export const createMempoolStore = ({
                 config,
                 entryPoint,
                 storeType: "processing",
-                redisEndpoint: config.redisEndpoint
+                redisEndpoint: config.redisEndpoint,
+                staleAfterMs: STALE_PROCESSING_MS,
+                commandTimeoutMs: REDIS_COMMAND_TIMEOUT_MS
             })
             submitted = createRedisStore({
                 config,
                 entryPoint,
                 storeType: "submitted",
-                redisEndpoint: config.redisEndpoint
+                redisEndpoint: config.redisEndpoint,
+                staleAfterMs: STALE_SUBMITTED_MS,
+                commandTimeoutMs: REDIS_COMMAND_TIMEOUT_MS
             })
 
             // Log the Redis keys being used
@@ -244,34 +269,30 @@ export const createMempoolStore = ({
                 )
             }
         },
-        addProcessing: ({
+        addProcessing: async ({
             entryPoint,
             userOpInfo
         }: EntryPointUserOpInfoParam) => {
             try {
                 const { processing } = getStoreHandlers(entryPoint)
                 logAddOperation(userOpInfo, "processing")
-                processing.add(userOpInfo)
-                return Promise.resolve()
+                await processing.add(userOpInfo)
             } catch (err) {
                 logger.error({ err }, "Failed to add to processing mempool")
                 sentry.captureException(err)
-                return Promise.resolve()
             }
         },
-        addSubmitted: ({
+        addSubmitted: async ({
             entryPoint,
             userOpInfo
         }: EntryPointUserOpInfoParam) => {
             try {
                 const { submitted } = getStoreHandlers(entryPoint)
                 logAddOperation(userOpInfo, "submitted")
-                submitted.add(userOpInfo)
-                return Promise.resolve()
+                await submitted.add(userOpInfo)
             } catch (err) {
                 logger.error({ err }, "Failed to add to submitted mempool")
                 sentry.captureException(err)
-                return Promise.resolve()
             }
         },
         removeOutstanding: async ({
@@ -384,6 +405,48 @@ export const createMempoolStore = ({
             }
 
             return { valid: true }
+        },
+
+        // Successor hold (fork-only, see ADR 0006). Only the exact predecessor
+        // counts: same sender, same nonce key, sequence - 1. A deployment at
+        // another nonce is a different conflict and does not hold.
+        hasPendingPredecessor: async ({
+            entryPoint,
+            userOp
+        }: { entryPoint: Address; userOp: UserOperation }) => {
+            // Sequence 0 has no predecessor in its key; nonce - 1 would wrap
+            // into the previous key's last sequence.
+            const [, nonceSequence] = getNonceKeyAndSequence(userOp.nonce)
+            if (nonceSequence === 0n) {
+                return false
+            }
+
+            const predecessor = { ...userOp, nonce: userOp.nonce - 1n }
+
+            try {
+                const { submitted, processing } = getStoreHandlers(entryPoint)
+                const conflicts = await Promise.all([
+                    processing.findConflicting(predecessor),
+                    submitted.findConflicting(predecessor)
+                ])
+                return conflicts.some(
+                    (conflict) => conflict?.reason === "conflicting_nonce"
+                )
+            } catch (err) {
+                // Holding is the safe answer: the userOp goes back to the
+                // queue for a later tick instead of being lost or failing
+                // the bundling pass. The store has no userOp hash (computing
+                // one for v0.8 is an RPC call), so sender and nonce identify
+                // it.
+                const { sender } = userOp
+                const nonce = toHex(userOp.nonce)
+                logger.error(
+                    { err, sender, nonce },
+                    `failed to look up the predecessor of ${sender} nonce ${nonce}, holding the userOp`
+                )
+                sentry.captureException(err)
+                return true
+            }
         },
 
         popConflictingOustanding: async ({

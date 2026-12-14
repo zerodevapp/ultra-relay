@@ -28,7 +28,7 @@ export const getRedisKeys = (config: AltoConfig) => {
         // Gas price queue
         gasPriceQueue: `${prefix}:gas-price`,
 
-        // Sender manager queue
-        senderManagerQueue: `${prefix}:sender-manager`
+        // Executor wallet pool (sets)
+        walletPool: `${prefix}:wallet-pool`
     }
 }

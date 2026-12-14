@@ -1,6 +1,7 @@
 import type { Logger } from "@alto/utils"
 import {
     type Hex,
+    HttpRequestError,
     type HttpTransport,
     type HttpTransportConfig,
     RpcRequestError,
@@ -9,6 +10,7 @@ import {
     getAbiItem,
     isHex,
     slice,
+    stringify,
     toFunctionSelector
 } from "viem"
 import { formatAbiItem, rpc } from "viem/utils"
@@ -83,6 +85,12 @@ const CALLPHASE_REVERTED_SELECTOR = toFunctionSelector(
         })
     )
 )
+
+// The HTTP statuses viem's buildRequest retries, honouring Retry-After, but
+// only when it sees an HttpRequestError. viem does not export the list.
+const RETRYABLE_HTTP_STATUSES = new Set([
+    403, 408, 413, 429, 500, 502, 503, 504
+])
 
 // Log the endpoint origin only (scheme + host): provider API keys live in
 // the path (Alchemy) or the query string, so neither is safe to log.
@@ -304,7 +312,8 @@ function reduceResultByMethod(
             }
             return reduced
         }
-        case "eth_getTransactionReceipt": {
+        case "eth_getTransactionReceipt":
+        case "eth_sendRawTransactionSync": {
             const reduced = pickFields(source, RECEIPT_FIELDS)
             if (Array.isArray(source.logs)) {
                 reduced.logsCount = source.logs.length
@@ -454,6 +463,7 @@ export function customTransport(
                     const body = { method, params }
                     const start = performance.now()
                     let responseHeaders: Record<string, string> | undefined
+                    let httpResponse: Response | undefined
                     // viem's timeout covers only up to headers; the body read is unbounded.
                     let headersAt: number | undefined
                     const fn = async (body: RpcRequest) => {
@@ -461,13 +471,20 @@ export function customTransport(
                             await rpc.http(url, {
                                 body,
                                 fetchOptions,
+                                maxResponseBodySize: false,
                                 onResponse: (response) => {
+                                    httpResponse = response
                                     headersAt = performance.now()
                                     responseHeaders = Object.fromEntries(
                                         response.headers.entries()
                                     )
                                 },
-                                timeout
+                                // Sync sends return at inclusion; geth and Nitro
+                                // hold them up to 20 s, reth 30 s.
+                                timeout:
+                                    method === "eth_sendRawTransactionSync"
+                                        ? 35_000
+                                        : timeout
                             })
                         ]
                     }
@@ -484,6 +501,14 @@ export function customTransport(
                     const logFullPayload = logger.isLevelEnabled("debug")
                     if (error) {
                         let loggerFn = logger.error.bind(logger)
+
+                        // EIP-7966 code 4: accepted, not yet included.
+                        if (
+                            method === "eth_sendRawTransactionSync" &&
+                            error?.code === 4
+                        ) {
+                            loggerFn = logger.info.bind(logger)
+                        }
 
                         if (isHex(error?.data) && error?.data?.length > 10) {
                             const errorSelector = slice(error?.data, 0, 4)
@@ -519,6 +544,25 @@ export function customTransport(
                             },
                             `upstream RPC ${method} to ${sanitizedUrl}${chainTag} failed after ${ms}ms`
                         )
+
+                        // viem 2.56 returns JSON-RPC errors from non-2xx
+                        // responses instead of throwing; keep the HTTP status
+                        // and headers so 429/5xx retries and Retry-After work.
+                        // Other statuses keep the typed JSON-RPC error, so a
+                        // 400/-32601 still marks eth_fillTransaction as
+                        // unsupported.
+                        if (
+                            httpResponse &&
+                            RETRYABLE_HTTP_STATUSES.has(httpResponse.status)
+                        ) {
+                            throw new HttpRequestError({
+                                body,
+                                details: stringify(error),
+                                headers: httpResponse.headers,
+                                status: httpResponse.status,
+                                url
+                            })
+                        }
 
                         throw new RpcRequestError({
                             body,

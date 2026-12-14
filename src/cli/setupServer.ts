@@ -113,7 +113,8 @@ const getExecutorManager = ({
     senderManager,
     metrics,
     gasPriceManager,
-    bundleManager
+    bundleManager,
+    requestShutdown
 }: {
     config: AltoConfig
     executor: Executor
@@ -122,6 +123,7 @@ const getExecutorManager = ({
     metrics: Metrics
     gasPriceManager: GasPriceManager
     bundleManager: BundleManager
+    requestShutdown: (reason: string) => void
 }) => {
     return new ExecutorManager({
         config,
@@ -130,7 +132,8 @@ const getExecutorManager = ({
         mempool,
         senderManager,
         metrics,
-        gasPriceManager
+        gasPriceManager,
+        requestShutdown
     })
 }
 
@@ -290,7 +293,15 @@ export const setupServer = async ({
         mempool,
         senderManager,
         metrics,
-        gasPriceManager
+        gasPriceManager,
+        // gracefulShutdown and rootLogger are defined below. Nothing calls
+        // this before setupServer returns: bundling awaits the store first.
+        requestShutdown: (reason) => {
+            gracefulShutdown(reason).catch((err) => {
+                rootLogger.error({ err }, `Error during ${reason} shutdown`)
+                process.exit(1)
+            })
+        }
     })
 
     const rpcEndpoint = getRpcHandler({
@@ -350,7 +361,13 @@ export const setupServer = async ({
 
     server.start()
 
+    let shuttingDown = false
     const gracefulShutdown = async (signal: string) => {
+        // A second signal must not run the shutdown again.
+        if (shuttingDown) {
+            return
+        }
+        shuttingDown = true
         rootLogger.info(`${signal} received, shutting down`)
 
         await server.stop()
@@ -364,8 +381,20 @@ export const setupServer = async ({
         })
 
         // mark all executors as processed
+        await senderManager.stopLeasing?.()
         for (const account of senderManager.getActiveWallets()) {
-            await senderManager.markWalletProcessed(account)
+            // One failed return must not keep the other wallets.
+            try {
+                await senderManager.markWalletProcessed(account)
+            } catch (error) {
+                rootLogger.error(
+                    {
+                        executor: account.address,
+                        error: error instanceof Error ? error.stack : error
+                    },
+                    "failed to return executor wallet at shutdown"
+                )
+            }
         }
 
         process.exit(0)

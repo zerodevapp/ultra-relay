@@ -165,7 +165,16 @@ export function createMetrics(registry: Registry, register = true) {
     const userOperationsResubmitted = new Counter({
         name: "ultra_relay_user_operations_resubmitted_total",
         help: "Number of user operations resubmitted",
-        labelNames: [] as const,
+        labelNames: ["reason"] as const,
+        registers
+    })
+
+    // Mirrors upstream alto_user_operations_dropped_total (#617); the label is
+    // normalized because our reasons carry revert data (see ADR 0006).
+    const userOperationsDropped = new Counter({
+        name: "ultra_relay_user_operations_dropped_total",
+        help: "Number of user operations dropped from mempool",
+        labelNames: ["reason"] as const,
         registers
     })
 
@@ -266,6 +275,7 @@ export function createMetrics(registry: Registry, register = true) {
         verificationGasLimitEstimationCount,
         replacedTransactions,
         userOperationsResubmitted,
+        userOperationsDropped,
         utilityWalletBalance,
         utilityWalletInsufficientBalance,
         executorWalletsBalances,

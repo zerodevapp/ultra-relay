@@ -23,16 +23,24 @@ import {
     ContractFunctionExecutionError,
     FeeCapTooLowError,
     type Hex,
+    HttpRequestError,
     InsufficientFundsError,
     IntrinsicGasTooLowError,
+    LimitExceededRpcError,
     NonceTooHighError,
     NonceTooLowError,
+    RpcRequestError,
+    TimeoutError,
     TransactionExecutionError
 } from "viem"
 import type { SendTransactionErrorType } from "viem"
 import type { SignedAuthorizationList } from "viem"
 import type { AltoConfig } from "../createConfig"
 import { filterOpsAndEstimateGas } from "./filterOpsAndEstimateGas"
+import {
+    type SentTransaction,
+    sendTransactionSync
+} from "./sendTransactionSync"
 import {
     encodeHandleOpsCalldata,
     getAuthorizationList,
@@ -47,6 +55,39 @@ import {
 // 13% to keep rounding headroom so resubmissions are never rejected with
 // "replacement transaction underpriced".
 const REPLACEMENT_MIN_BUMP_PERCENT = 113n
+
+// HTTP statuses that mean the endpoint could not take the request right now
+// (request timeout, rate limit), not that it refused this transaction.
+const TRANSIENT_HTTP_STATUSES: ReadonlySet<number> = new Set([408, 429])
+
+// JSON-RPC codes providers use for rate limiting: 429 (e.g. Alchemy),
+// LimitExceededRpcError (-32005) and QuickNode's -32007. viem's own retry
+// logic (shouldRetry in utils/buildRequest) treats the same codes as transient.
+const RATE_LIMIT_RPC_CODES: ReadonlySet<number> = new Set([
+    429,
+    LimitExceededRpcError.code,
+    -32007
+])
+
+// The node that takes the bundle transaction failed at the transport level or
+// rate-limited us: a timeout, no response at all (status undefined), a 5xx,
+// an HTTP 408 or 429, or a JSON-RPC rate-limit code. A rejected send spends no
+// gas, so counting it toward the resubmit cap would only drop valid userOps.
+// Walks the cause chain so it matches a bare error and one wrapped in a
+// TransactionExecutionError alike. Any other 4xx is the node or gateway
+// refusing this transaction (for example a 413), so it must count toward the
+// resubmit cap and falls through to the normal classification.
+const isSendTransportError = (err: unknown): boolean =>
+    err instanceof BaseError &&
+    err.walk(
+        (e) =>
+            e instanceof TimeoutError ||
+            (e instanceof HttpRequestError &&
+                (e.status === undefined ||
+                    e.status >= 500 ||
+                    TRANSIENT_HTTP_STATUSES.has(e.status))) ||
+            (e instanceof RpcRequestError && RATE_LIMIT_RPC_CODES.has(e.code))
+    ) !== null
 
 type HandleOpsTxParams = {
     gas: bigint
@@ -107,7 +148,7 @@ export class Executor {
         bundleGasUsed
     }: {
         bundle: UserOperationBundle
-        networkGasPrice: GasPriceParameters
+        networkGasPrice: GasPriceParameters | undefined
         networkBaseFee: bigint
         totalBeneficiaryFees: bigint
         bundleGasUsed: bigint
@@ -117,23 +158,40 @@ export class Executor {
             resubmitMultiplierCeiling,
             legacyTransactions,
             chainType,
-            arbitrumGasBidMultiplier
+            arbitrumGasBidMultiplier,
+            arbitrumPriorityFeePerGas
         } = this.config
 
-        // Arbtirum's sequencer orders based on first come first serve.
-        // Because of this, maxFee/maxPriorityFee is ignored and the bundler *always* pays the network's baseFee.
-        // The bundler need to set a large enough gasBid to account for network baseFee fluctuations.
-        // GasBid = min(maxFee, base + priority)
+        // Arbitrum charges min(maxFee, baseFee + priorityFee). maxFee carries
+        // headroom for baseFee moves between estimation and inclusion. The
+        // priority fee is a separate, configurable bid (default 0): with
+        // priority ordering live the tip is collected, and a tip equal to
+        // maxFee made every bundle pay the whole headroom.
         if (chainType === "arbitrum") {
+            const resubmitPercent =
+                100n + 20n * BigInt(bundle.submissionAttempts)
             const scaledBaseFee = scaleBigIntByPercent(
                 networkBaseFee,
-                100n + 20n * BigInt(bundle.submissionAttempts)
+                resubmitPercent
+            )
+            // Scaled with retries too, so a non-zero tip still clears the
+            // replacement-price rule on resubmission.
+            const priorityFee = scaleBigIntByPercent(
+                arbitrumPriorityFeePerGas,
+                resubmitPercent
             )
 
             return {
-                maxFeePerGas: scaledBaseFee * arbitrumGasBidMultiplier,
-                maxPriorityFeePerGas: scaledBaseFee * arbitrumGasBidMultiplier
+                maxFeePerGas: maxBigInt(
+                    scaledBaseFee * arbitrumGasBidMultiplier,
+                    scaledBaseFee + priorityFee
+                ),
+                maxPriorityFeePerGas: priorityFee
             }
+        }
+
+        if (!networkGasPrice) {
+            throw new Error("Network gas price is required outside Arbitrum")
         }
 
         // Increase network gas price for resubmissions to improve tx inclusion
@@ -218,7 +276,8 @@ export class Executor {
             walletClients,
             publicClient,
             privateEndpointSubmissionAttempts,
-            maxBundlingGasPrice
+            maxBundlingGasPrice,
+            sendTransactionSync: useSyncSubmission
         } = this.config
 
         // Use private wallet for configured number of attempts if available, then switch to public
@@ -241,6 +300,7 @@ export class Executor {
             data: handleOpsCalldata,
             from: account.address,
             chain: publicClient.chain,
+            chainId: publicClient.chain.id,
             gas,
             account,
             nonce,
@@ -251,6 +311,7 @@ export class Executor {
 
         let attempts = 0
         let transactionHash: Hex | undefined
+        let receipt: SentTransaction["receipt"]
         const maxAttempts = sendHandleOpsRetryCount
 
         // Try sending the transaction and updating relevant fields if there is an error.
@@ -286,17 +347,33 @@ export class Executor {
                     }
                 }
 
-                transactionHash = await timed(
+                // With `sync`, the span covers the wait for inclusion.
+                const sent: SentTransaction = await timed(
                     childLogger,
                     "walletClient.sendTransaction",
                     {
                         attempt: attempts,
                         isPrivate: usePrivateEndpoint,
                         executor: account.address,
-                        entryPoint
+                        entryPoint,
+                        sync: useSyncSubmission
                     },
-                    () => walletClient.sendTransaction(request)
+                    async () =>
+                        useSyncSubmission
+                            ? sendTransactionSync({
+                                  walletClient,
+                                  request,
+                                  logger: childLogger
+                              })
+                            : {
+                                  transactionHash:
+                                      await walletClient.sendTransaction(
+                                          request
+                                      )
+                              }
                 )
+                transactionHash = sent.transactionHash
+                receipt = sent.receipt
 
                 childLogger.info(
                     {
@@ -411,7 +488,7 @@ export class Executor {
             throw new Error("Transaction hash not assigned")
         }
 
-        return transactionHash as Hex
+        return { transactionHash: transactionHash as Hex, receipt }
     }
 
     async bundle({
@@ -424,7 +501,7 @@ export class Executor {
     }: {
         executor: Account
         userOpBundle: UserOperationBundle
-        networkGasPrice: GasPriceParameters
+        networkGasPrice: GasPriceParameters | undefined
         networkBaseFee: bigint
         nonce: number
         previousTransactionRequest?: {
@@ -550,6 +627,7 @@ export class Executor {
         }
 
         let transactionHash: HexData32
+        let receipt: SentTransaction["receipt"]
         try {
             const isLegacyTransaction = this.config.legacyTransactions
             const authorizationList = getAuthorizationList(userOpsToBundle)
@@ -575,7 +653,7 @@ export class Executor {
                 }
             }
 
-            transactionHash = await timed(
+            const sent = await timed(
                 childLogger,
                 "sendHandleOpsTransaction",
                 {
@@ -597,6 +675,8 @@ export class Executor {
                         submissionAttempts: userOpBundle.submissionAttempts
                     })
             )
+            transactionHash = sent.transactionHash
+            receipt = sent.receipt
 
             this.eventManager.emitSubmitted({
                 userOpHashes: getUserOpHashes(userOpsToBundle),
@@ -604,20 +684,41 @@ export class Executor {
                 submissionAttempts: userOpBundle.submissionAttempts,
                 bundlerMaxFeePerGas: maxFeePerGas,
                 bundlerMaxPriorityFeePerGas: maxPriorityFeePerGas,
-                networkMaxFeePerGas: networkGasPrice.maxFeePerGas,
+                networkMaxFeePerGas: networkGasPrice?.maxFeePerGas,
                 networkMaxPriorityFeePerGas:
-                    networkGasPrice.maxPriorityFeePerGas,
+                    networkGasPrice?.maxPriorityFeePerGas,
                 networkBaseFee
             })
         } catch (err: unknown) {
             const { rejectedUserOps, userOpsToBundle } = filterOpsResult
 
+            const sendTransportErrorResult = (e: unknown): BundleResult => {
+                childLogger.warn(
+                    { err: jsonStringifyWithBigint(e) },
+                    "transport error submitting bundle transaction"
+                )
+                return {
+                    success: false,
+                    reason: "send_transport_error",
+                    rejectedUserOps,
+                    recoverableOps: userOpsToBundle
+                }
+            }
+
             const isViemExecutionError =
                 err instanceof ContractFunctionExecutionError ||
                 err instanceof TransactionExecutionError
 
+            // Send endpoint outage: infrastructure failure, never counts toward
+            // the resubmit cap (the userOps themselves are fine).
+            const transportError = isSendTransportError(err)
+
             // Unknown error, return INTERNAL FAILURE.
             if (!isViemExecutionError) {
+                if (transportError) {
+                    return sendTransportErrorResult(err)
+                }
+
                 sentry.captureException(err)
                 childLogger.error(
                     { err: JSON.stringify(err) },
@@ -694,6 +795,10 @@ export class Executor {
                 }
             }
 
+            if (transportError) {
+                return sendTransportErrorResult(err)
+            }
+
             childLogger.error(
                 {
                     err: jsonStringifyWithBigint(err)
@@ -716,6 +821,7 @@ export class Executor {
             userOpsBundled,
             rejectedUserOps,
             transactionHash,
+            receipt,
             transactionRequest: {
                 maxFeePerGas,
                 maxPriorityFeePerGas,

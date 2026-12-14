@@ -138,6 +138,7 @@ export const executorArgsSchema = z.object({
     "executor-refill-interval": z.number().int().min(0),
     "executor-gas-multiplier": z.string().transform((val) => BigInt(val)),
     "send-handle-ops-retry-count": z.number().int().default(3),
+    "send-transaction-sync": z.boolean().default(false),
     "transaction-underpriced-multiplier": z
         .string()
         .transform((val) => BigInt(val)),
@@ -149,9 +150,22 @@ export const executorArgsSchema = z.object({
         .string()
         .transform((val) => BigInt(val))
         .default("5"),
+    "arbitrum-priority-fee-per-gas": z
+        .string()
+        .transform((val) => parseGwei(val))
+        .default("0"),
+    "arbitrum-skip-network-gas-price": z.boolean().default(false),
     "binary-search-max-retries": z.number().int().min(1).default(3),
     "private-endpoint-submission-attempts": z.number().int().min(0).default(3),
     "max-stuck-attempts-before-rotation": z.number().int().min(1).default(5),
+    // Same name and counter as upstream #617, which leaves it unset (no limit)
+    // and counts every failure. Default 7 because an uncapped loop drained an
+    // executor wallet (ZER-1350, ZER-1010), set just above a full stuck-bundle
+    // cycle (1 send + 4 fee bumps + 1 rotation send = 6 attempts with the
+    // default max-stuck-attempts-before-rotation of 5) so such a userOp still
+    // gets one retry. Infrastructure failures are exempt so an RPC blip cannot
+    // drop the queue. See ADR 0006.
+    "max-resubmits": z.number().int().min(0).default(7),
     "max-bundling-gas-price": z.preprocess(
         (v) => (v === "" ? undefined : v),
         z
@@ -200,6 +214,11 @@ export const compatibilityArgsSchema = z.object({
         .string()
         .transform((val) => parseGwei(val))
         .optional(),
+    "max-priority-fee-per-gas-cap": z
+        .string()
+        .transform((val) => parseGwei(val))
+        .refine((val) => val > 0n, "must be greater than 0")
+        .optional(),
     "supports-eip7623": z.boolean().default(false)
 })
 
@@ -237,7 +256,9 @@ export const logArgsSchema = z.object({
     "mempool-log-level": logLevel.optional(),
     "executor-log-level": logLevel.optional(),
     "reputation-manager-log-level": logLevel.optional(),
-    "nonce-queuer-log-level": logLevel.optional()
+    "nonce-queuer-log-level": logLevel.optional(),
+    "enable-event-loop-metrics": z.boolean().default(false),
+    "event-loop-block-threshold-ms": z.number().int().min(25).default(50)
 })
 
 export const debugArgsSchema = z.object({
