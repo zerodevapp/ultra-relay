@@ -8,7 +8,12 @@ import {
 } from "viem/account-abstraction"
 import { describe, expect, it, test } from "vitest"
 import { minBigInt } from "./bigInt"
-import { getRequiredPrefund, getUserOpHash, toPackedUserOp } from "./userop"
+import {
+    getRequiredPrefund,
+    getUserOpHash,
+    toPackedUserOp,
+    toUnpackedUserOp
+} from "./userop"
 
 const v07Base = {
     sender: "0x0000000000000000000000000000000000000001",
@@ -222,5 +227,33 @@ describe("getUserOpHash", () => {
                 expectedPacked
             )
         }
+    })
+})
+
+describe("toUnpackedUserOp", () => {
+    const packedBase = {
+        sender: getAddress("0x1111111111111111111111111111111111111111"),
+        nonce: 0n,
+        callData: "0x",
+        accountGasLimits: `0x${"00".repeat(32)}`,
+        preVerificationGas: 0n,
+        gasFees: `0x${"00".repeat(32)}`,
+        paymasterAndData: "0x",
+        signature: "0x"
+    } as const
+
+    // Upstream #741 packs a short-form 0x7702 userOp without factoryData as
+    // the 2-byte initCode 0x7702; unpacking it must give the marker back.
+    test("2-byte 0x7702 initCode unpacks to factory 0x7702", () => {
+        const userOp = toUnpackedUserOp({ ...packedBase, initCode: "0x7702" })
+
+        expect(userOp.factory).toBe("0x7702")
+        expect(userOp.factoryData).toBeNull()
+    })
+
+    test("0x7702 with a short non-zero suffix is not the marker", () => {
+        expect(() =>
+            toUnpackedUserOp({ ...packedBase, initCode: "0x7702ff" })
+        ).toThrow()
     })
 })

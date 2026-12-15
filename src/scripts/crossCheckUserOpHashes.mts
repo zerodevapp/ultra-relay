@@ -51,7 +51,7 @@ import {
     toHex
 } from "viem"
 import { recoverAuthorizationAddress } from "viem/utils"
-import type { PackedUserOperation, UserOperation } from "../types"
+import type { UserOperation } from "../types"
 import { EntryPointV06Abi, EntryPointV07Abi } from "../types/contracts"
 import { getUserOpHash, toUnpackedUserOp } from "../utils/userop"
 
@@ -173,23 +173,6 @@ async function loadTransaction({
     return { tx, receipt, authorizations }
 }
 
-// unPackInitCode throws on the 2-byte 0x7702 initCode some bundlers pack, so
-// only that exact value is unpacked here; production helpers stay unchanged.
-function unpackUserOp(packedUserOp: PackedUserOperation): UserOperation {
-    const { initCode } = packedUserOp
-    if (initCode === "0x7702") {
-        return {
-            ...toUnpackedUserOp({ ...packedUserOp, initCode: "0x" }),
-            factory: "0x7702",
-            factoryData: null
-        }
-    }
-    if (initCode !== "0x" && size(initCode) < 20) {
-        throw new Error(`unsupported short initCode ${initCode}`)
-    }
-    return toUnpackedUserOp(packedUserOp)
-}
-
 // Returns null when the input is not a handleOps call.
 function decodeHandleOps({
     version,
@@ -233,7 +216,7 @@ function decodeHandleOps({
         paymasterAndData: packedUserOp.paymasterAndData,
         // gasFees packs maxPriorityFeePerGas and maxFeePerGas.
         boosted: BigInt(packedUserOp.gasFees) === 0n,
-        toUserOp: () => unpackUserOp(packedUserOp)
+        toUserOp: () => toUnpackedUserOp(packedUserOp)
     }))
 }
 

@@ -1,4 +1,4 @@
-import { http, createTestClient } from "viem"
+import { http, createTestClient, zeroAddress } from "viem"
 import {
     type EntryPointVersion,
     UserOperationNotFoundError,
@@ -8,12 +8,17 @@ import {
     entryPoint08Address,
     entryPoint09Address
 } from "viem/account-abstraction"
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts"
 import { foundry } from "viem/chains"
 import { beforeEach, describe, expect, inject, test } from "vitest"
 import {
     beforeEachCleanUp,
     getPimlicoClient,
-    getSmartAccountClient
+    getPublicClient,
+    getSimple7702AccountImplementationAddress,
+    getSmartAccountClient,
+    sendBundleNow,
+    setBundlingMode
 } from "../src/utils/index.js"
 
 describe.each([
@@ -123,6 +128,62 @@ describe.each([
             expect(response?.entryPoint).toBe(entryPoint)
             expect(response?.blockHash).not.toBeUndefined()
             expect(response?.transactionHash).not.toBeUndefined()
+        })
+
+        // viem's Simple7702 account sends factory "0x7702" with empty
+        // factoryData, which upstream #741 packs as the 2-byte initCode
+        // 0x7702. The lookup must unpack it back to the short marker.
+        test("returns a short-form 0x7702 userOp without factoryData", async (ctx) => {
+            // The 0x7702 factory marker exists from EntryPoint 0.8.
+            if (entryPointVersion === "0.6" || entryPointVersion === "0.7") {
+                ctx.skip()
+            }
+
+            await setBundlingMode({ mode: "manual", altoRpc })
+
+            const privateKey = generatePrivateKey()
+            const owner = privateKeyToAccount(privateKey)
+            const smartAccountClient = await getSmartAccountClient({
+                entryPointVersion,
+                privateKey,
+                anvilRpc,
+                altoRpc,
+                use7702: true
+            })
+
+            const authorization = await owner.signAuthorization({
+                chainId: foundry.id,
+                nonce: await getPublicClient(anvilRpc).getTransactionCount({
+                    address: owner.address
+                }),
+                contractAddress:
+                    getSimple7702AccountImplementationAddress(entryPointVersion)
+            })
+
+            const hash = await smartAccountClient.sendUserOperation({
+                calls: [
+                    {
+                        to: zeroAddress,
+                        data: "0x",
+                        value: 0n
+                    }
+                ],
+                authorization
+            })
+
+            await sendBundleNow({ altoRpc })
+
+            const receipt =
+                await smartAccountClient.waitForUserOperationReceipt({ hash })
+            expect(receipt.success).toBe(true)
+
+            const response = await smartAccountClient.getUserOperation({
+                hash
+            })
+
+            expect(response.entryPoint).toBe(entryPoint)
+            expect(response.userOperation.factory).toBe("0x7702")
+            expect(response.userOperation.factoryData).toBeUndefined()
         })
     }
 )

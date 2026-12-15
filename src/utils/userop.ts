@@ -16,7 +16,6 @@ import {
     decodeEventLog,
     getAbiItem,
     getAddress,
-    pad,
     size,
     slice,
     toHex,
@@ -70,6 +69,16 @@ function unPackInitCode(initCode: Hex) {
         }
     }
 
+    // diverges from upstream #741: upstream's unpack throws on the 2-byte
+    // marker #741 emits, so eth_getUserOperationByHash returned null, see
+    // ADR 0008
+    if (initCode === "0x7702") {
+        return {
+            factory: "0x7702" as const,
+            factoryData: null
+        }
+    }
+
     return {
         factory: getAddress(slice(initCode, 0, 20)),
         factoryData: size(initCode) > 20 ? slice(initCode, 20) : null
@@ -115,6 +124,20 @@ function unpackPaymasterAndData(paymasterAndData: Hex) {
 export function toViemUserOp(
     userOp: UserOperation07 | UserOperation08 | UserOperation09
 ) {
+    // EntryPoint v0.8+ treats initCode as EIP-7702 only when its first
+    // 20 bytes are 0x7702 zero-padded to 20 bytes. Pad the short "0x7702"
+    // form when factoryData is present, otherwise factoryData shifts into
+    // the marker check and simulation fails with "AA10 sender already
+    // constructed". Short-form ops without factoryData already pass the
+    // check via calldata zero-padding, so their packed bytes are left
+    // unchanged.
+    //
+    // https://github.com/eth-infinitism/account-abstraction/blob/develop/contracts/core/EntryPoint.sol#L514-L522
+    const shouldPadEip7702Factory =
+        userOp.factory === "0x7702" &&
+        userOp.factoryData != null &&
+        size(userOp.factoryData) > 0
+
     const base = {
         ...userOp,
         paymaster: userOp.paymaster ?? undefined,
@@ -122,13 +145,9 @@ export function toViemUserOp(
         paymasterVerificationGasLimit:
             userOp.paymasterVerificationGasLimit ?? undefined,
         paymasterPostOpGasLimit: userOp.paymasterPostOpGasLimit ?? undefined,
-        // diverges from upstream #655: pads the short 0x7702 factory marker to
-        // 20 bytes, as packing did before #655, because viem writes it
-        // unpadded; temporary until upstream #741 (Task 4), see ADR 0008
-        factory:
-            userOp.factory === "0x7702"
-                ? pad(userOp.factory, { dir: "right", size: 20 })
-                : (userOp.factory ?? undefined),
+        factory: shouldPadEip7702Factory
+            ? "0x7702000000000000000000000000000000000000"
+            : (userOp.factory ?? undefined),
         factoryData: userOp.factoryData ?? undefined
     }
 
