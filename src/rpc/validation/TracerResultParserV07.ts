@@ -9,7 +9,7 @@ import {
     ValidationErrors,
     type ValidationResult07
 } from "@alto/types"
-import { areAddressesEqual, isVersion08 } from "@alto/utils"
+import { areAddressesEqual, isVersion08, isVersion09 } from "@alto/utils"
 import type { Abi, AbiFunction } from "abitype"
 // This file contains references to validation rules, in the format [xxx-###]
 // where xxx is OP/STO/COD/EP/SREP/EREP/UREP/ALT, and ### is a number
@@ -413,24 +413,19 @@ const callsFromEntryPointMethodSigs: { [key: string]: string } = {
     })
 }
 
-/**
- * parse collected simulation traces and revert if they break our rules
- * @param userOp the userOperation that was used in this simulation
- * @param tracerResults the tracer return value
- * @param validationResult output from simulateValidation
- * @param entryPoint the entryPoint that hosted the "simulatedValidation" traced call.
- * @return list of contract addresses referenced by this UserOp
- */
-export function tracerResultParserV07(
-    userOp: UserOperation07,
-    tracerResults: BundlerTracerResult,
-    validationResult: ValidationResult07,
+// opcodes from [OP-011]
+export function getBannedOpCodes({
+    userOp,
+    entryPointAddress
+}: {
+    userOp: UserOperation07
     entryPointAddress: Address
-): [string[], StorageMap] {
-    // todo: block access to no-code addresses (might need update to tracer)
-
-    // opcodes from [OP-011]
-    const bannedOpCodes = isVersion08(userOp, entryPointAddress)
+}): Set<string> {
+    // diverges from upstream #655: upstream never taught this check about
+    // 0.9, so 0.9 gets the 0.7 set (bans PREVRANDAO, lets BLOBHASH and
+    // BLOBBASEFEE through); 0.9 succeeds 0.8 and takes its set, see ADR 0008
+    return isVersion08(userOp, entryPointAddress) ||
+        isVersion09(userOp, entryPointAddress)
         ? new Set([
               "GAS",
               "NUMBER",
@@ -466,6 +461,25 @@ export function tracerResultParserV07(
               "SELFBALANCE",
               "BALANCE"
           ])
+}
+
+/**
+ * parse collected simulation traces and revert if they break our rules
+ * @param userOp the userOperation that was used in this simulation
+ * @param tracerResults the tracer return value
+ * @param validationResult output from simulateValidation
+ * @param entryPoint the entryPoint that hosted the "simulatedValidation" traced call.
+ * @return list of contract addresses referenced by this UserOp
+ */
+export function tracerResultParserV07(
+    userOp: UserOperation07,
+    tracerResults: BundlerTracerResult,
+    validationResult: ValidationResult07,
+    entryPointAddress: Address
+): [string[], StorageMap] {
+    // todo: block access to no-code addresses (might need update to tracer)
+
+    const bannedOpCodes = getBannedOpCodes({ userOp, entryPointAddress })
 
     // eslint-disable-next-line @typescript-eslint/no-base-to-string
     if (Object.values(tracerResults.callsFromEntryPoint).length < 1) {

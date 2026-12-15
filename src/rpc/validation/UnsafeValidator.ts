@@ -22,7 +22,7 @@ import {
     entryPointExecutionErrorSchema07
 } from "@alto/types"
 import type { Logger, Metrics } from "@alto/utils"
-import { isVersion06, timed } from "@alto/utils"
+import { getViemEntryPointVersion, isVersion06, timed } from "@alto/utils"
 import * as sentry from "@sentry/node"
 import type { StateOverride } from "viem"
 import {
@@ -562,7 +562,11 @@ export class UnsafeValidator implements InterfaceValidator {
         const simulateValidationResult = await timed(
             this.logger,
             "v07.simulateValidation",
-            { sender: userOp.sender, entryPoint, version: "0.7" },
+            {
+                sender: userOp.sender,
+                entryPoint,
+                version: getViemEntryPointVersion(userOp, entryPoint)
+            },
             () =>
                 this.gasEstimationHandler.gasEstimator07.simulateValidation({
                     entryPoint,

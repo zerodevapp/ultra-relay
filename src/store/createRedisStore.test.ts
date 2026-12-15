@@ -1,5 +1,10 @@
 import { type AddressInfo, type Socket, connect, createServer } from "node:net"
-import type { Address, HexData32, UserOpInfo } from "@alto/types"
+import type {
+    Address,
+    HexData32,
+    UserOpInfo,
+    UserOperation09
+} from "@alto/types"
 import { Redis } from "ioredis"
 import pino from "pino"
 import { getAddress } from "viem"
@@ -516,5 +521,45 @@ describe.skipIf(!redisUrl)("RedisStore stale entry eviction", () => {
         for (const key of Object.values(k)) {
             expect(await inspect.hlen(key)).toBe(0)
         }
+    })
+
+    it("reads a 0.9 userOp with paymasterSignature and eip7702Auth back from Redis unchanged", async () => {
+        const userOp: UserOperation09 = {
+            sender,
+            nonce: 126n,
+            callData: "0x",
+            callGasLimit: 100_000n,
+            verificationGasLimit: 100_000n,
+            preVerificationGas: 100_000n,
+            maxPriorityFeePerGas: 1n,
+            maxFeePerGas: 1n,
+            signature: "0x",
+            factory: "0x7702",
+            factoryData: null,
+            paymaster: getAddress("0x00000000000000000000000000000000000000aa"),
+            paymasterVerificationGasLimit: 30_000n,
+            paymasterPostOpGasLimit: 20_000n,
+            paymasterData: "0xdeadbeef",
+            paymasterSignature: `0x${"ab".repeat(65)}`,
+            eip7702Auth: {
+                address: getAddress(
+                    "0x00000000000000000000000000000000000000cc"
+                ),
+                chainId: 8453,
+                nonce: 3,
+                r: `0x${"11".repeat(32)}`,
+                s: `0x${"22".repeat(32)}`,
+                v: 27n,
+                yParity: 0
+            }
+        }
+        await newStore().add({ ...makeUserOpInfo(hash(1)), userOp })
+
+        // A fresh store holds nothing in memory, so this can only answer
+        // from what Redis stored.
+        const conflict = await newStore().findConflicting(userOp)
+
+        expect(conflict?.reason).toBe("conflicting_nonce")
+        expect(conflict?.userOp).toEqual(userOp)
     })
 })

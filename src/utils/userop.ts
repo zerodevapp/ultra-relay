@@ -16,6 +16,7 @@ import {
     decodeEventLog,
     getAbiItem,
     getAddress,
+    hexToNumber,
     size,
     slice,
     toHex,
@@ -326,6 +327,48 @@ export function toUnpackedUserOp(
         paymasterPostOpGasLimit: paymasterPostOpGasLimit,
         paymasterData: paymasterData,
         signature: packedUserOp.signature
+    }
+}
+
+// The 0.9 EntryPoint carries paymasterSignature at the end of
+// paymasterAndData: paymasterData ‖ signature ‖ uint16(length) ‖ magic.
+// Splits it back off an unpacked paymasterData, reading the suffix the way
+// the EntryPoint does (UserOperationLib.getPaymasterSignatureLength): data
+// without the magic, a zero length or a length that does not fit carries no
+// signature and is returned unchanged.
+export function splitPaymasterSignature09(paymasterData: Hex | null): {
+    paymasterData: Hex | null
+    paymasterSignature: Hex | null
+} {
+    const magic = "0x22e325a297439656"
+    const suffixSize = 2 + size(magic)
+    const unchanged = { paymasterData, paymasterSignature: null }
+
+    if (!paymasterData) {
+        return unchanged
+    }
+
+    const dataSize = size(paymasterData)
+    if (
+        dataSize < suffixSize ||
+        slice(paymasterData, dataSize - size(magic)).toLowerCase() !== magic
+    ) {
+        return unchanged
+    }
+
+    const suffixStart = dataSize - suffixSize
+    const signatureSize = hexToNumber(
+        slice(paymasterData, suffixStart, suffixStart + 2)
+    )
+    if (signatureSize === 0 || signatureSize > suffixStart) {
+        return unchanged
+    }
+
+    const signatureStart = suffixStart - signatureSize
+    return {
+        paymasterData:
+            signatureStart > 0 ? slice(paymasterData, 0, signatureStart) : null,
+        paymasterSignature: slice(paymasterData, signatureStart, suffixStart)
     }
 }
 

@@ -1,19 +1,31 @@
 import { readFileSync } from "node:fs"
-import { type UserOperation07, userOperationSchema } from "@alto/types"
-import { type Address, getAddress } from "viem"
+import {
+    type UserOperation07,
+    type UserOperation09,
+    userOperationSchema
+} from "@alto/types"
+import { type Address, type Hex, getAddress, size } from "viem"
 import {
     entryPoint09Address,
     getUserOperationHash,
     toPackedUserOperation
 } from "viem/account-abstraction"
-import { describe, expect, it, test } from "vitest"
+import { describe, expect, it, test, vi } from "vitest"
+import { encodeHandleOpsCalldata } from "../executor/utils"
 import { minBigInt } from "./bigInt"
 import {
     getRequiredPrefund,
     getUserOpHash,
+    splitPaymasterSignature09,
     toPackedUserOp,
     toUnpackedUserOp
 } from "./userop"
+
+// Importing executor/utils reaches utils/logger, which builds a Logtail
+// transport at module load when BETTER_STACK_TOKEN is set.
+vi.hoisted(() => {
+    process.env.BETTER_STACK_TOKEN = ""
+})
 
 const v07Base = {
     sender: "0x0000000000000000000000000000000000000001",
@@ -255,5 +267,127 @@ describe("toUnpackedUserOp", () => {
         expect(() =>
             toUnpackedUserOp({ ...packedBase, initCode: "0x7702ff" })
         ).toThrow()
+    })
+})
+
+// A 0.9 userOp with a paymaster, as the RPC schema would parse it.
+const v09WithPaymaster: UserOperation09 = {
+    sender: getAddress("0x1111111111111111111111111111111111111111"),
+    nonce: 5n,
+    factory: null,
+    factoryData: null,
+    callData: "0x1234",
+    callGasLimit: 100_000n,
+    verificationGasLimit: 200_000n,
+    preVerificationGas: 50_000n,
+    maxFeePerGas: 10n,
+    maxPriorityFeePerGas: 2n,
+    paymaster: getAddress("0x3333333333333333333333333333333333333333"),
+    paymasterVerificationGasLimit: 30_000n,
+    paymasterPostOpGasLimit: 20_000n,
+    paymasterData: "0xdeadbeef",
+    paymasterSignature: null,
+    signature: "0x5678"
+}
+
+const paymasterSignature65: Hex = `0x${"ab".repeat(65)}`
+
+describe("encodeHandleOpsCalldata", () => {
+    // The bundle byte cap measures this calldata, so the 0.9 suffix must be
+    // in it: 65 signature bytes + 2 length bytes + 8 magic bytes grow
+    // paymasterAndData from 52 to 127 bytes, two 32-byte ABI words to four.
+    test("handleOps calldata carries the paymasterSignature", () => {
+        const beneficiary = getAddress(
+            "0x2222222222222222222222222222222222222222"
+        )
+        const calldata = (paymasterSignature: Hex | null) =>
+            encodeHandleOpsCalldata({
+                userOps: [
+                    {
+                        ...v09WithPaymaster,
+                        paymasterData: "0x",
+                        paymasterSignature
+                    }
+                ],
+                beneficiary
+            })
+
+        expect(size(calldata(paymasterSignature65))).toBe(
+            size(calldata(null)) + 64
+        )
+    })
+})
+
+describe("splitPaymasterSignature09", () => {
+    const roundTrip = (userOp: UserOperation07 | UserOperation09) =>
+        splitPaymasterSignature09(
+            toUnpackedUserOp(toPackedUserOp(userOp)).paymasterData
+        )
+
+    test("inverts toPackedUserOp for a 0.9 userOp with a signature", () => {
+        expect(
+            roundTrip({
+                ...v09WithPaymaster,
+                paymasterSignature: paymasterSignature65
+            })
+        ).toEqual({
+            paymasterData: "0xdeadbeef",
+            paymasterSignature: paymasterSignature65
+        })
+    })
+
+    test("gives null paymasterData when only the signature follows the gas limits", () => {
+        expect(
+            roundTrip({
+                ...v09WithPaymaster,
+                paymasterData: null,
+                paymasterSignature: paymasterSignature65
+            })
+        ).toEqual({
+            paymasterData: null,
+            paymasterSignature: paymasterSignature65
+        })
+    })
+
+    test("inverts toPackedUserOp for a 0.9 userOp without a signature", () => {
+        expect(roundTrip(v09WithPaymaster)).toEqual({
+            paymasterData: "0xdeadbeef",
+            paymasterSignature: null
+        })
+    })
+
+    test("leaves 0.8-style paymasterData without the magic unchanged", () => {
+        const { paymasterSignature: _, ...v08WithPaymaster } = v09WithPaymaster
+
+        expect(roundTrip(v08WithPaymaster)).toEqual({
+            paymasterData: "0xdeadbeef",
+            paymasterSignature: null
+        })
+        expect(splitPaymasterSignature09(null)).toEqual({
+            paymasterData: null,
+            paymasterSignature: null
+        })
+    })
+
+    test("leaves the data unchanged when the length does not fit", () => {
+        // Claims a 0x0005-byte signature, but only 4 bytes precede the suffix.
+        const paymasterData: Hex = "0xdeadbeef000522e325a297439656"
+
+        expect(splitPaymasterSignature09(paymasterData)).toEqual({
+            paymasterData,
+            paymasterSignature: null
+        })
+    })
+
+    // The EntryPoint reads a zero length as "no signature" and keeps the
+    // suffix in the signed paymasterData (UserOperationLib.sol
+    // getSignedPaymasterData), so the lookup must too.
+    test("leaves a zero-length suffix in paymasterData, as the EntryPoint does", () => {
+        const paymasterData: Hex = "0xdeadbeef000022e325a297439656"
+
+        expect(splitPaymasterSignature09(paymasterData)).toEqual({
+            paymasterData,
+            paymasterSignature: null
+        })
     })
 })

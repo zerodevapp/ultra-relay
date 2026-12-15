@@ -12,6 +12,7 @@ import {
     isVersion06,
     isVersion07,
     isVersion08,
+    isVersion09,
     toPackedUserOp
 } from "@alto/utils"
 import { type Address, type StateOverride, getContract } from "viem"
@@ -41,6 +42,15 @@ export const pimlicoSimulateAssetChangeHandler = createMethodHandler({
             logger.warn("pimlicoSimulation must be provided")
             throw new RpcError(
                 "pimlicoSimulation must be provided",
+                ValidationErrors.InvalidFields
+            )
+        }
+
+        // diverges from upstream: upstream routes 0.9 to the 0.7 branch, see
+        // ADR 0008
+        if (isVersion09(userOp as UserOperation, entryPoint)) {
+            throw new RpcError(
+                "pimlico_simulateAssetChange does not support EntryPoint 0.9 yet",
                 ValidationErrors.InvalidFields
             )
         }

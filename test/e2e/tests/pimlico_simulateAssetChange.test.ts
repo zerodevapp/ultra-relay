@@ -535,3 +535,52 @@ describe.each([
         })
     }
 )
+
+describe("0.9 pimlico_simulateAssetChange", () => {
+    const altoRpc = inject("altoRpc")
+    const anvilRpc = inject("anvilRpc")
+
+    beforeEach(async () => {
+        await beforeEachCleanUp({ anvilRpc, altoRpc })
+    })
+
+    // No 0.9 simulateAssetChange contract exists yet, so the bundler must
+    // refuse instead of simulating against the 0.7 contract.
+    test("rejects an EntryPoint 0.9 userOp", async () => {
+        const smartAccountClient = await getSmartAccountClient({
+            entryPointVersion: "0.9",
+            privateKey: generatePrivateKey(),
+            anvilRpc,
+            altoRpc
+        })
+        const bundlerClient: ReturnType<typeof createClient> = createClient({
+            transport: http(altoRpc)
+        })
+
+        const userOp = await smartAccountClient.prepareUserOperation({
+            calls: [
+                {
+                    to: privateKeyToAddress(generatePrivateKey()),
+                    value: parseEther("0.1"),
+                    data: "0x"
+                }
+            ]
+        })
+
+        await expect(
+            bundlerClient.request({
+                method: "pimlico_simulateAssetChange",
+                params: [
+                    deepHexlify(userOp),
+                    smartAccountClient.account.entryPoint.address,
+                    {
+                        addresses: [smartAccountClient.account.address],
+                        tokens: [NATIVE_TOKEN_ADDRESS]
+                    }
+                ]
+            })
+        ).rejects.toThrow(
+            "pimlico_simulateAssetChange does not support EntryPoint 0.9 yet"
+        )
+    })
+})
