@@ -15,6 +15,7 @@ import type { Metrics } from "@alto/utils"
 import {
     getAddressFromInitCodeOrPaymasterAndData,
     getSerializedHandleOpsTx,
+    getUserOpHash,
     scaleBigIntByPercent
 } from "@alto/utils"
 import { type Hex, getAddress, size, toHex } from "viem"
@@ -2832,6 +2833,42 @@ describe("Mempool.resubmitUserOps", () => {
         expect("submittedAt" in restored).toBe(false)
     })
 
+    it("resubmitUserOps keeps the stored userOpHash", async () => {
+        const monitor = { setUserOpStatus: vi.fn() } as unknown as Monitor
+        const eventManager = {
+            emitAddedToMempool: vi.fn()
+        } as unknown as EventManager
+        const { mempool, store } = makeHarness({
+            config: makeConfig(),
+            monitor,
+            eventManager
+        })
+        const storedHash = `0x${"11".repeat(32)}` as Hex
+        const userOpInfo: UserOpInfo = {
+            ...makeUserOpInfoV06(1),
+            userOpHash: storedHash
+        }
+        const recomputed = getUserOpHash({
+            userOp: userOpInfo.userOp,
+            entryPointAddress: ENTRY_POINT_V06,
+            chainId: CHAIN_ID
+        })
+        expect(recomputed).not.toBe(storedHash)
+        await store.addProcessing({ entryPoint: ENTRY_POINT_V06, userOpInfo })
+
+        await mempool.resubmitUserOps({
+            userOps: [userOpInfo],
+            entryPoint: ENTRY_POINT_V06,
+            reason: "test"
+        })
+
+        const hashes = (await store.dumpOutstanding(ENTRY_POINT_V06)).map(
+            (info) => info.userOpHash
+        )
+        expect(hashes).toEqual([storedHash])
+        expect(hashes).not.toContain(recomputed)
+    })
+
     // The drop after a refused re-add is launched without await. A rejected
     // drop must be logged rather than escape as an unhandled rejection, which
     // shuts the process down, and must not hold up or fail resubmitUserOps.
@@ -4005,7 +4042,7 @@ describe("isolation and successor hold", () => {
             reason: "sibling_op_reverted"
         })
 
-        // 2. add() recomputes the hash, so the records are told apart by
+        // 2. The records are told apart by
         // sender.
         const bundles = await mempool.getBundles()
         expect(

@@ -23,3 +23,4 @@ relies on. Each divergence is a row below and a code comment that says
 | Area | Upstream | Ours | Why |
 |---|---|---|---|
 | `encodeUserOp` / `fillUserOpWithDummyData` export (#604) | private | exported | The hashing fixture tests import `encodeUserOp`; upstream `main` exports both again (`encodeUserOp.ts`), so keeping them exported avoids churn in a later merge |
+| Resubmission hash (#643) | `add()` takes the whole `userOpInfo` and reuses its stored hash | `add()` keeps its signature and takes an optional `userOpHash`; `resubmitUserOp` passes `userOpInfo.userOpHash` | Keeps the fork's `add()` call sites unchanged. Without it, a userOp accepted by the old build and resubmitted under the new build is re-hashed to a value no on-chain UserOperationEvent carries, which makes receipt parsing throw for its whole bundle |
