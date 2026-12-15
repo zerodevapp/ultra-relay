@@ -39,6 +39,7 @@ import { ceilDiv } from "./helpers"
 import { isVersion06, isVersion07, toPackedUserOp } from "./userop"
 
 // Encodes a user operation into bytes for gas calculation
+// diverges from upstream #604: fixture tests import it, see ADR 0008
 export function encodeUserOp(userOp: UserOperation): Uint8Array {
     const p = fillUserOpWithDummyData(userOp)
 
@@ -130,6 +131,7 @@ const defaultOverHeads: GasOverheads = {
     floorPerTokenGasCost: 10n
 }
 
+// diverges from upstream #604: upstream main exports it again, see ADR 0008
 export function fillUserOpWithDummyData(userOp: UserOperation): UserOperation {
     if (isVersion06(userOp)) {
         return {

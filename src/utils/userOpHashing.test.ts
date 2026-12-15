@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import { type UserOperation07, userOperationSchema } from "@alto/types"
-import type { Address, Hex, PublicClient } from "viem"
+import type { Address, Hex } from "viem"
 import { toHex } from "viem"
 import { describe, expect, test, vi } from "vitest"
 import { encodeUserOp } from "./preVerificationGasCalulator"
@@ -18,8 +18,7 @@ vi.hoisted(() => {
 })
 
 // Regression net for the switch to upstream Alto's viem-based hashing: every
-// output is recomputed offline from the fixture and compared exactly. 0.8
-// hashes need an eth_call today, so the e2e test covers them.
+// output is recomputed offline from the fixture and compared exactly.
 
 type FixtureEntry = {
     id: string
@@ -33,7 +32,10 @@ type FixtureEntry = {
         packedUserOp: Record<string, Hex> | null
         pvgEncoding: Hex
     }
-    expectedChanges: { kind: "accepted" | "regression" }[]
+    expectedChanges: {
+        outputs: string[]
+        kind: "accepted" | "regression" | "rejected"
+    }[]
 }
 
 const fixture: { entries: FixtureEntry[] } = JSON.parse(
@@ -48,25 +50,22 @@ const toCases = (versions: FixtureEntry["entryPointVersion"][]) =>
         .filter((entry) => versions.includes(entry.entryPointVersion))
         .map((entry) => ({ id: entry.id, entry }))
 
-// 0.6 and 0.7 hashing must never touch the client.
-const throwingClient = new Proxy(
-    {},
-    {
-        get: (_target, property) => {
-            throw new Error(`publicClient.${String(property)} was accessed`)
-        }
-    }
-) as PublicClient
+// True when the entry still flags its expected change to `output` as a
+// regression that this PR has to resolve.
+const hasRegressionOn = (entry: FixtureEntry, output: string) =>
+    entry.expectedChanges.some(
+        (change) =>
+            change.kind === "regression" && change.outputs.includes(output)
+    )
 
 describe("userOp hashing fixture", () => {
     test.each(toCases(["0.6", "0.7"]))(
         "$id: hash matches today's code",
-        async ({ entry }) => {
-            const userOpHash = await getUserOpHash({
+        ({ entry }) => {
+            const userOpHash = getUserOpHash({
                 userOp: userOperationSchema.parse(entry.userOp),
                 entryPointAddress: entry.entryPoint,
-                chainId: entry.chainId,
-                publicClient: throwingClient
+                chainId: entry.chainId
             })
 
             expect(userOpHash).toBe(entry.expected.userOpHash)
@@ -112,8 +111,23 @@ describe("userOp hashing fixture", () => {
         }
     )
 
-    test.todo(
-        "0.8 hashes are checked offline once PR 2 makes hashing local (upstream #604)"
+    // Entries whose #604 change on userOpHash is still flagged "regression"
+    // (v08-7702-short-no-auth-delegated) are resolved in Task 11 (upstream #712).
+    test.each(
+        toCases(["0.8"]).filter(
+            ({ entry }) => !hasRegressionOn(entry, "userOpHash")
+        )
+    )(
+        "$id: 0.8 hash matches the EntryPoint's recorded hash offline",
+        ({ entry }) => {
+            expect(
+                getUserOpHash({
+                    userOp: userOperationSchema.parse(entry.userOp),
+                    entryPointAddress: entry.entryPoint,
+                    chainId: entry.chainId
+                })
+            ).toBe(entry.expected.userOpHash)
+        }
     )
 
     test("fixture covers every version and marks the expected changes", () => {

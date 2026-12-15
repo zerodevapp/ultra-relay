@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { readFileSync } from "node:fs"
+import { userOperationSchema } from "@alto/types"
+import type { Address } from "viem"
+import { describe, expect, it, test } from "vitest"
 import { minBigInt } from "./bigInt"
-import { getRequiredPrefund } from "./userop"
+import { getRequiredPrefund, getUserOpHash } from "./userop"
 
 const v07Base = {
     sender: "0x0000000000000000000000000000000000000001",
@@ -100,5 +103,52 @@ describe("getRequiredPrefund", () => {
 
         expect(maxPossibleRefund).toBe(3_500_000n)
         expect(minBigInt(balanceChange, maxPossibleRefund)).toBe(3_500_000n)
+    })
+})
+
+describe("getUserOpHash", () => {
+    // An authorization may name its delegate as `address` or `contractAddress`
+    // (both accepted by the schema); the hash must not depend on which.
+    test("eip7702Auth with contractAddress hashes like address", () => {
+        const fixture: {
+            entries: {
+                id: string
+                entryPoint: Address
+                chainId: number
+                userOp: Record<string, unknown>
+            }[]
+        } = JSON.parse(
+            readFileSync(
+                new URL("./__fixtures__/userOpHashing.json", import.meta.url),
+                "utf8"
+            )
+        )
+        const entry = fixture.entries.find(
+            (candidate) => candidate.id === "v08-7702-short-data-auth"
+        )
+        if (!entry) {
+            throw new Error("fixture entry v08-7702-short-data-auth missing")
+        }
+        const { address, ...authorization } = entry.userOp.eip7702Auth as {
+            address: Address
+        }
+        const withAddress = userOperationSchema.parse(entry.userOp)
+        const withContractAddress = userOperationSchema.parse({
+            ...entry.userOp,
+            eip7702Auth: { ...authorization, contractAddress: address }
+        })
+        expect(withContractAddress.eip7702Auth).toHaveProperty(
+            "contractAddress",
+            address
+        )
+        expect(withContractAddress.eip7702Auth).not.toHaveProperty("address")
+
+        const hash = (userOp: typeof withAddress) =>
+            getUserOpHash({
+                userOp,
+                entryPointAddress: entry.entryPoint,
+                chainId: entry.chainId
+            })
+        expect(hash(withContractAddress)).toBe(hash(withAddress))
     })
 })

@@ -108,8 +108,8 @@ export async function addToMempoolIfValid({
     const logCtx = { sender: userOp.sender, apiVersion, boost }
 
     // Compute the hash first so cap-check rejections can be properly attributed.
-    // getUserOpHash is sync for v06/v07 and a cheap contract-read for v08, so
-    // this adds negligible latency before the expensive parallel block below.
+    // getUserOpHash is local and synchronous for every version, so this adds
+    // negligible latency before the expensive parallel block below.
     const userOpHash = await timed(
         rpcHandler.logger,
         "getUserOpHash",
@@ -118,8 +118,7 @@ export async function addToMempoolIfValid({
             getUserOpHash({
                 userOp,
                 entryPointAddress: entryPoint,
-                chainId: rpcHandler.config.chainId,
-                publicClient: rpcHandler.config.publicClient
+                chainId: rpcHandler.config.chainId
             })
     )
 
