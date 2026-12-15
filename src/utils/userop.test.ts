@@ -1,9 +1,14 @@
 import { readFileSync } from "node:fs"
-import { userOperationSchema } from "@alto/types"
-import type { Address } from "viem"
+import { type UserOperation07, userOperationSchema } from "@alto/types"
+import { type Address, getAddress } from "viem"
+import {
+    entryPoint09Address,
+    getUserOperationHash,
+    toPackedUserOperation
+} from "viem/account-abstraction"
 import { describe, expect, it, test } from "vitest"
 import { minBigInt } from "./bigInt"
-import { getRequiredPrefund, getUserOpHash } from "./userop"
+import { getRequiredPrefund, getUserOpHash, toPackedUserOp } from "./userop"
 
 const v07Base = {
     sender: "0x0000000000000000000000000000000000000001",
@@ -150,5 +155,72 @@ describe("getUserOpHash", () => {
                 chainId: entry.chainId
             })
         expect(hash(withContractAddress)).toBe(hash(withAddress))
+    })
+
+    // A 0.9 userOp may omit paymasterSignature or send it as null; either way
+    // our hash and packing must equal viem's for a userOp without one.
+    test("0.9 userOp without paymasterSignature hashes and packs like viem", () => {
+        const chainId = 31337
+        const viemUserOp = {
+            sender: getAddress("0x1111111111111111111111111111111111111111"),
+            nonce: 5n,
+            factory: getAddress("0x2222222222222222222222222222222222222222"),
+            factoryData: "0xabcd",
+            callData: "0x1234",
+            callGasLimit: 100_000n,
+            verificationGasLimit: 200_000n,
+            preVerificationGas: 50_000n,
+            maxFeePerGas: 10n,
+            maxPriorityFeePerGas: 2n,
+            paymaster: getAddress("0x3333333333333333333333333333333333333333"),
+            paymasterVerificationGasLimit: 30_000n,
+            paymasterPostOpGasLimit: 20_000n,
+            paymasterData: "0xdeadbeef",
+            signature: "0x5678"
+        } as const
+        const rpcUserOp = {
+            sender: "0x1111111111111111111111111111111111111111",
+            nonce: "0x5",
+            factory: "0x2222222222222222222222222222222222222222",
+            factoryData: "0xabcd",
+            callData: "0x1234",
+            callGasLimit: "0x186a0",
+            verificationGasLimit: "0x30d40",
+            preVerificationGas: "0xc350",
+            maxFeePerGas: "0xa",
+            maxPriorityFeePerGas: "0x2",
+            paymaster: "0x3333333333333333333333333333333333333333",
+            paymasterVerificationGasLimit: "0x7530",
+            paymasterPostOpGasLimit: "0x4e20",
+            paymasterData: "0xdeadbeef",
+            signature: "0x5678"
+        }
+
+        const expectedHash = getUserOperationHash({
+            chainId,
+            entryPointAddress: entryPoint09Address,
+            entryPointVersion: "0.9",
+            userOperation: viemUserOp
+        })
+        const expectedPacked = toPackedUserOperation(viemUserOp)
+
+        for (const userOp of [
+            userOperationSchema.parse(rpcUserOp),
+            userOperationSchema.parse({
+                ...rpcUserOp,
+                paymasterSignature: null
+            })
+        ]) {
+            expect(
+                getUserOpHash({
+                    userOp,
+                    entryPointAddress: entryPoint09Address,
+                    chainId
+                })
+            ).toBe(expectedHash)
+            expect(toPackedUserOp(userOp as UserOperation07)).toEqual(
+                expectedPacked
+            )
+        }
     })
 })

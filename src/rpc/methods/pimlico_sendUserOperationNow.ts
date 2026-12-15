@@ -1,5 +1,4 @@
 import {
-    type EntryPointVersion,
     RpcError,
     type UserOpInfo,
     type UserOperationBundle,
@@ -8,8 +7,7 @@ import {
 } from "@alto/types"
 import {
     getUserOpHash,
-    isVersion07,
-    isVersion08,
+    getViemEntryPointVersion,
     parseUserOpReceipt
 } from "@alto/utils"
 import { createMethodHandler } from "../createMethodHandler"
@@ -49,15 +47,8 @@ export const pimlicoSendUserOperationNowHandler = createMethodHandler({
             submissionAttempts: 0
         }
 
-        // Derive version
-        let version: EntryPointVersion
-        if (isVersion08(userOp, entryPoint)) {
-            version = "0.8"
-        } else if (isVersion07(userOp)) {
-            version = "0.7"
-        } else {
-            version = "0.6"
-        }
+        // Derive version.
+        const version = getViemEntryPointVersion(userOp, entryPoint)
 
         const bundle: UserOperationBundle = {
             entryPoint,

@@ -26,6 +26,8 @@ src/contracts/*
 !src/contracts/EntryPointFilterOpsOverride.sol/EntryPointFilterOpsOverride08.json
 !src/contracts/EntryPointGasEstimationOverride.sol/
 !src/contracts/EntryPointGasEstimationOverride.sol/EntryPointGasEstimationOverride06.json
+!src/contracts/EntryPointSimulations.sol/EntryPointSimulations09.json
+!src/contracts/EntryPointFilterOpsOverride.sol/EntryPointFilterOpsOverride09.json
 
 docs/superpowers/*
 .claude

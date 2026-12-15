@@ -4,7 +4,6 @@ import {
     type Address,
     EntryPointV06Abi,
     EntryPointV07Abi,
-    type EntryPointVersion,
     type InterfaceValidator,
     type ReferencedCodeHashes,
     type RejectedUserOp,
@@ -23,9 +22,9 @@ import {
     getNonceKeyAndSequence,
     getSerializedHandleOpsTx,
     getUserOpHash,
+    getViemEntryPointVersion,
     isVersion06,
     isVersion07,
-    isVersion08,
     jsonStringifyWithBigint,
     minBigInt,
     scaleBigIntByPercent,
@@ -1047,14 +1046,10 @@ export class Mempool {
                 }
 
                 // Derive version
-                let version: EntryPointVersion
-                if (isVersion08(firstOp.userOp, entryPoint)) {
-                    version = "0.8"
-                } else if (isVersion07(firstOp.userOp)) {
-                    version = "0.7"
-                } else {
-                    version = "0.6"
-                }
+                const version = getViemEntryPointVersion(
+                    firstOp.userOp,
+                    entryPoint
+                )
 
                 // Setup for next bundle
                 const currentBundle: UserOperationBundle = {
