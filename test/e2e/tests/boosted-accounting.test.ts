@@ -46,7 +46,7 @@ type SubmissionSchema = [
 const COUNTER_BYTECODE: Hex = "0x600a600c600039600a6000f360005460010160005500"
 const REQUIRE_PVG_ENFORCEMENT = process.env.E2E_REQUIRE_PVG_ENFORCEMENT === "1"
 
-describe.each(["0.6", "0.7", "0.8"] as const)(
+describe.each(["0.6", "0.7", "0.8", "0.9"] as const)(
     "boosted accounting EntryPoint %s",
     (entryPointVersion: EntryPointVersion) => {
         const anvilRpc = inject("anvilRpc")
@@ -391,10 +391,11 @@ describe.each(["0.6", "0.7", "0.8"] as const)(
         // Characterization (ZER-1444), observed 2026-12-14:
         // eth_sendUserOperation does not reject paymaster fields on a boosted
         // user operation; only boost_sendUserOperation does. On EntryPoint
-        // 0.6, 0.7 and 0.8 the user operation is included, the
-        // UserOperationEvent names the paymaster, and the zero gas price makes
-        // the charge 0. A different outcome here is a behaviour change to
-        // flag, not a test to update silently.
+        // 0.6, 0.7 and 0.8 (and 0.9, observed 2026-12-15 for ZER-1449) the
+        // user operation is included, the UserOperationEvent names the
+        // paymaster, and the zero gas price makes the charge 0. A different
+        // outcome here is a behaviour change to flag, not a test to update
+        // silently.
         test("eth_sendUserOperation: boosted userOp that names a paymaster", async () => {
             const paymaster = await deployPaymaster({ entryPoint, anvilRpc })
             const account = await makeAccount(false)
