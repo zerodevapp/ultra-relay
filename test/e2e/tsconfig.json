@@ -20,6 +20,10 @@
     "noErrorTruncation": true,
     "exclude": [
         "node_modules",
+        // Imports src code, whose extensionless imports and @alto/* paths do
+        // not type-check under this config's NodeNext resolution. Vitest runs
+        // it through the @alto/* aliases in vitest.config.ts.
+        "tests/userOpHashing.test.ts",
     ],
     //"files": ["./hardhat.config.ts"],
     "ts-node": {

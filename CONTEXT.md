@@ -39,6 +39,12 @@ A user operation that deploys its smart account as part of execution (carries
 initCode on v0.6, a factory on v0.7+). At most one deployment operation per
 sender may be pending at a time; a newer one displaces the older.
 
+### Boosted user operation
+A user operation with both fee fields set to zero, so its account pays nothing
+and the relay pays the gas of the transaction that includes it. In plain terms,
+bundler-paid. Whether it also names a paymaster does not change what it is.
+Avoid: **sponsored** (a paymaster sponsors; that is a different payer).
+
 ### Mempool stages
 The lifecycle stages of an accepted user operation. **Outstanding**: accepted
 and waiting to be picked for a bundle. **Processing**: picked for a bundle

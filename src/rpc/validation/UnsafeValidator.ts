@@ -59,6 +59,16 @@ function decodeRevertReason(errorData: string): string {
     return errorData
 }
 
+// Fork-only: upstream Alto returns the bare "0x". An empty revert from the call
+// phase is most often a value transfer the sender cannot afford, which the EVM
+// rejects before the target runs. See ADR 0007.
+function formatCallRevertReason(revertData: string): string {
+    if (revertData === "0x") {
+        return "0x; possibly insufficient sender balance"
+    }
+    return decodeRevertReason(revertData)
+}
+
 export class UnsafeValidator implements InterfaceValidator {
     config: AltoConfig
     metrics: Metrics
@@ -285,7 +295,7 @@ export class UnsafeValidator implements InterfaceValidator {
                 }
 
                 throw new RpcError(
-                    `UserOperation reverted during simulation with reason: ${decodeRevertReason(retryData)}`,
+                    `UserOperation reverted during simulation with reason: ${formatCallRevertReason(retryData)}`,
                     ExecutionErrors.UserOperationReverted,
                     rpcData
                 )
@@ -334,7 +344,7 @@ export class UnsafeValidator implements InterfaceValidator {
                 }
             }
 
-            const decodedReason = decodeRevertReason(errorData)
+            const decodedReason = formatCallRevertReason(errorData)
             return {
                 result: "failed",
                 data: `UserOperation reverted during simulation with reason: ${decodedReason}`,

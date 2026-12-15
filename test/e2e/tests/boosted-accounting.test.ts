@@ -1,9 +1,12 @@
 import {
     http,
     type Address,
+    type BaseError,
     type Hex,
+    RpcRequestError,
     createClient,
     createPublicClient,
+    parseEther,
     parseEventLogs,
     rpcSchema,
     zeroAddress
@@ -19,6 +22,7 @@ import {
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts"
 import { foundry } from "viem/chains"
 import { beforeEach, describe, expect, inject, test } from "vitest"
+import { deployPaymaster } from "../src/testPaymaster.js"
 import { getEntryPointAddress } from "../src/utils/entrypoint.js"
 import {
     beforeEachCleanUp,
@@ -348,5 +352,106 @@ describe.each(["0.6", "0.7", "0.8"] as const)(
                 ).toBe(1n)
             }
         )
+
+        test("eth_estimateUserOperationGas: boosted over-balance transfer returns the balance hint", async () => {
+            const account = await makeAccount(false)
+
+            const error = await account.client
+                .prepareUserOperation({
+                    calls: [
+                        {
+                            to: privateKeyToAccount(generatePrivateKey())
+                                .address,
+                            value: parseEther("1"),
+                            data: "0x"
+                        }
+                    ],
+                    maxFeePerGas: 0n,
+                    maxPriorityFeePerGas: 0n
+                })
+                .catch((err: unknown) => err)
+
+            const rpcRequestError = (error as BaseError).walk(
+                (err) => err instanceof RpcRequestError
+            )
+            const rpcError = (rpcRequestError as RpcRequestError)
+                .cause as unknown as {
+                code: number
+                message: string
+                data?: unknown
+            }
+
+            expect(rpcError.code).toBe(-32521)
+            expect(rpcError.message).toBe(
+                "UserOperation reverted during simulation with reason: 0x; possibly insufficient sender balance"
+            )
+            expect(rpcError.data).toBeUndefined()
+        })
+
+        // Characterization (ZER-1444), observed 2026-12-14:
+        // eth_sendUserOperation does not reject paymaster fields on a boosted
+        // user operation; only boost_sendUserOperation does. On EntryPoint
+        // 0.6, 0.7 and 0.8 the user operation is included, the
+        // UserOperationEvent names the paymaster, and the zero gas price makes
+        // the charge 0. A different outcome here is a behaviour change to
+        // flag, not a test to update silently.
+        test("eth_sendUserOperation: boosted userOp that names a paymaster", async () => {
+            const paymaster = await deployPaymaster({ entryPoint, anvilRpc })
+            const account = await makeAccount(false)
+            const sender = account.client.account.address
+            // Gas limits, including preVerificationGas, are estimated before
+            // the paymaster fields are added. Boosted user operations skip the
+            // preVerificationGas check today; if that enforcement lands (see
+            // the strict PVG test above), this test may flip for a reason
+            // unrelated to the paymaster.
+            const userOp = await prepare(account)
+            if (entryPointVersion === "0.6") {
+                userOp.paymasterAndData = paymaster
+            } else {
+                userOp.paymaster = paymaster
+                userOp.paymasterData = "0x"
+                userOp.paymasterVerificationGasLimit = 100_000n
+                userOp.paymasterPostOpGasLimit = 0n
+            }
+            userOp.signature =
+                await account.client.account.signUserOperation(userOp)
+
+            // submit() asserts no paymaster, so send the raw request. No
+            // retries, so a lost response is not resent (viem's own
+            // sendUserOperation disables retries for the same reason).
+            const hash = await createClient({
+                transport: http(`${altoRpc}/v1/rpc`, { retryCount: 0 }),
+                rpcSchema: rpcSchema<SubmissionSchema>()
+            }).request({
+                method: "eth_sendUserOperation",
+                params: [formatUserOperationRequest(userOp), entryPoint]
+            })
+
+            // Fail before the 60 s test timeout so the error names the hash.
+            const receipt = await account.client.waitForUserOperationReceipt({
+                hash,
+                timeout: 45_000
+            })
+            expect(receipt.success).toBe(true)
+            expect(receipt.paymaster).toBe(paymaster)
+            const transaction = await publicClient.getTransactionReceipt({
+                hash: receipt.receipt.transactionHash
+            })
+            // The relay's executor paid for the bundle at a nonzero gas price.
+            expect(transaction.status).toBe("success")
+            expect(transaction.effectiveGasPrice).toBeGreaterThan(0n)
+            const event = parseEventLogs({
+                abi: entryPoint07Abi,
+                eventName: "UserOperationEvent",
+                logs: transaction.logs.filter(
+                    (log) =>
+                        log.address.toLowerCase() === entryPoint.toLowerCase()
+                )
+            }).find((event) => event.args.userOpHash === hash)
+            expect(event?.args.sender).toBe(sender)
+            expect(event?.args.paymaster).toBe(paymaster)
+            expect(event?.args.actualGasCost).toBe(0n)
+            await assertUnfunded(sender)
+        })
     }
 )

@@ -217,6 +217,18 @@ describe("UnsafeValidator.validateHandleOp second validation", () => {
         })
     })
 
+    test("fails then the retry fails with empty revert data: -32521 with the balance hint", async () => {
+        const { validator } = setup([FAIL("0x"), FAIL("0x")])
+
+        await expect(
+            validator.validateHandleOp(argsFor(userOp07))
+        ).rejects.toMatchObject({
+            code: -32521,
+            message:
+                "UserOperation reverted during simulation with reason: 0x; possibly insufficient sender balance"
+        })
+    })
+
     test.each([false, true])(
         "final validation trusts the execution marker without caller overrides (overrides=%s)",
         async (overrides) => {
@@ -343,8 +355,42 @@ describe("UnsafeValidator.getExecutionResult with the estimator's failed result"
 
         expect(result).toEqual({
             result: "failed",
-            data: "UserOperation reverted during simulation with reason: 0x",
+            data: "UserOperation reverted during simulation with reason: 0x; possibly insufficient sender balance",
             code: -32521
+        })
+        expect(result).not.toHaveProperty("faultOrigin")
+    })
+
+    test("revert data decoding to the string 0x gets no hint", async () => {
+        const validator = stubSimulation({
+            result: "failed",
+            data: encodeErrorResult({
+                abi: parseAbi(["error Error(string)"]),
+                errorName: "Error",
+                args: ["0x"]
+            }),
+            code: -32521
+        })
+
+        const result = await validator.getExecutionResult(argsFor(userOp07))
+
+        expect(result).toMatchObject({
+            data: "UserOperation reverted during simulation with reason: 0x"
+        })
+    })
+
+    test("AA23 keeps its raw message and -32500 without the hint", async () => {
+        const validator = stubSimulation({
+            result: "failed",
+            data: "AA23 reverted 0x",
+            code: -32521
+        })
+
+        const result = await validator.getExecutionResult(argsFor(userOp07))
+
+        expect(result).toMatchObject({
+            data: "AA23 reverted 0x",
+            code: -32500
         })
     })
 })
