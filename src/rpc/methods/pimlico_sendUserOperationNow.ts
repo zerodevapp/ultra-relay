@@ -26,6 +26,15 @@ export const pimlicoSendUserOperationNowHandler = createMethodHandler({
         const [userOp, entryPoint] = params
         rpcHandler.ensureEntryPointIsSupported(entryPoint)
 
+        // Validate userOp fields (sync - fail fast before expensive async checks)
+        const [fieldsValid, fieldsError] = rpcHandler.validateUserOpFields({
+            userOp,
+            entryPoint
+        })
+        if (!fieldsValid) {
+            throw new RpcError(fieldsError, ValidationErrors.InvalidFields)
+        }
+
         const userOpHash = getUserOpHash({
             userOp,
             entryPointAddress: entryPoint,

@@ -6,7 +6,9 @@ import {
 import {
     http,
     type Address,
+    BaseError,
     type Hex,
+    RpcRequestError,
     concat,
     createPublicClient,
     createTestClient,
@@ -948,6 +950,185 @@ describe.each([
                     receipts.every((receipt) => receipt.paymaster === paymaster)
                 ).toEqual(true)
             }
+        })
+
+        test("Should throw if paymasterData contains PAYMASTER_SIG_MAGIC (EntryPoint 0.9 only)", async () => {
+            // This validation only applies to EntryPoint 0.9
+            if (entryPointVersion !== "0.9") {
+                return
+            }
+
+            const client = await getSmartAccountClient({
+                entryPointVersion,
+                anvilRpc,
+                altoRpc
+            })
+
+            const op = (await client.prepareUserOperation({
+                calls: [
+                    {
+                        to: TO_ADDRESS,
+                        value: VALUE,
+                        data: "0x"
+                    }
+                ]
+            })) as UserOperation
+
+            // Set paymaster with paymasterData ending in PAYMASTER_SIG_MAGIC
+            // This magic value (0x22e325a297439656) indicates the signature should be in paymasterSignature field
+            // See: https://docs.erc4337.io/paymasters/paymaster-signature.html
+            const paymasterSigMagic = "0x22e325a297439656"
+            op.paymaster = paymaster
+            op.paymasterVerificationGasLimit = 100_000n
+            op.paymasterPostOpGasLimit = 50_000n
+            // Append PAYMASTER_SIG_MAGIC to valid paymaster data - this should be rejected
+            // (our test paymaster takes no encoded paymasterData, so any
+            // bytes stand in for upstream's encodePaymasterData())
+            op.paymasterData = concat(["0xdeadbeef", paymasterSigMagic as Hex])
+
+            op.signature = await client.account.signUserOperation(op)
+
+            try {
+                await client.sendUserOperation(op)
+                expect.fail("Must throw")
+            } catch (err) {
+                expect(err).toBeInstanceOf(BaseError)
+                const error = err as BaseError
+
+                // Check that the error mentions PAYMASTER_SIG_MAGIC
+                expect(error.details).toMatch(/PAYMASTER_SIG_MAGIC/i)
+                expect(error.details).toBe(
+                    "paymasterData incorrectly contains PAYMASTER_SIG_MAGIC signature placeholder. The actual paymaster signature must be included in userOp.paymasterSignature instead."
+                )
+
+                // Check for RPC error code
+                const rpcError = error.walk(
+                    (e) => e instanceof RpcRequestError
+                ) as RpcRequestError
+                expect(rpcError).toBeDefined()
+                expect(rpcError.code).toBe(-32602) // ValidationErrors.InvalidFields
+            }
+        })
+
+        // A paymaster signs after the user, so its signature travels in
+        // paymasterSignature, outside the userOp hash.
+        test("Should estimate and include a userOp with a paymasterSignature (EntryPoint 0.9 only)", async (ctx) => {
+            if (entryPointVersion !== "0.9") {
+                ctx.skip()
+            }
+
+            const client = await getSmartAccountClient({
+                entryPointVersion,
+                anvilRpc,
+                altoRpc
+            })
+
+            const paymasterSignature: Hex = `0x${"ab".repeat(65)}`
+
+            // No paymaster gas limits, so viem estimates them through
+            // eth_estimateUserOperationGas with the paymasterSignature set.
+            const op = (await client.prepareUserOperation({
+                calls: [
+                    {
+                        to: TO_ADDRESS,
+                        value: VALUE,
+                        data: "0x"
+                    }
+                ],
+                paymaster,
+                paymasterData: "0xdeadbeef",
+                paymasterSignature
+            } as Parameters<
+                typeof client.prepareUserOperation
+            >[0])) as UserOperation<"0.9">
+
+            expect(op.paymasterSignature).toBe(paymasterSignature)
+            expect(op.paymasterVerificationGasLimit).toBeGreaterThan(0n)
+
+            op.signature = await client.account.signUserOperation(op)
+
+            const hash = await client.sendUserOperation(op)
+            const receipt = await client.waitForUserOperationReceipt({ hash })
+
+            expect(receipt.success).toBe(true)
+            expect(receipt.paymaster).toBe(paymaster)
+        })
+
+        // Paymasters return stub data with the signature suffix already packed
+        // into paymasterData (data || dummy signature || uint16(length) ||
+        // magic); estimation must accept it although sending rejects it.
+        test("Should estimate a userOp whose stub paymasterData carries the signature suffix (EntryPoint 0.9 only)", async (ctx) => {
+            if (entryPointVersion !== "0.9") {
+                ctx.skip()
+            }
+
+            const client = await getSmartAccountClient({
+                entryPointVersion,
+                anvilRpc,
+                altoRpc
+            })
+
+            const estimation = await client.estimateUserOperationGas({
+                calls: [
+                    {
+                        to: TO_ADDRESS,
+                        value: VALUE,
+                        data: "0x"
+                    }
+                ],
+                paymaster,
+                paymasterData: concat([
+                    "0xdeadbeef",
+                    `0x${"ff".repeat(65)}`,
+                    "0x0041",
+                    "0x22e325a297439656"
+                ])
+            })
+
+            expect(estimation.verificationGasLimit).toBeGreaterThan(0n)
+            expect(estimation.callGasLimit).toBeGreaterThan(0n)
+            expect(estimation.preVerificationGas).toBeGreaterThan(0n)
+            expect(estimation.paymasterVerificationGasLimit).toBeGreaterThan(0n)
+        })
+
+        // Spec D14: viem packs paymasterSignature for any EntryPoint, but
+        // before 0.9 the EntryPoint hashes it as paymasterData, so the hashes
+        // would disagree.
+        test("Should reject paymasterSignature during estimation before EntryPoint 0.9", async (ctx) => {
+            if (entryPointVersion !== "0.7" && entryPointVersion !== "0.8") {
+                ctx.skip()
+            }
+
+            const client = await getSmartAccountClient({
+                entryPointVersion,
+                anvilRpc,
+                altoRpc
+            })
+
+            const error = await client
+                .estimateUserOperationGas({
+                    calls: [
+                        {
+                            to: TO_ADDRESS,
+                            value: VALUE,
+                            data: "0x"
+                        }
+                    ],
+                    paymaster,
+                    paymasterData: "0xdeadbeef",
+                    paymasterSignature: `0x${"ab".repeat(65)}`
+                } as Parameters<typeof client.estimateUserOperationGas>[0])
+                .catch((err: unknown) => err)
+
+            expect(error).toBeInstanceOf(BaseError)
+            expect((error as BaseError).details).toBe(
+                "paymasterSignature is only supported on EntryPoint 0.9"
+            )
+
+            const rpcError = (error as BaseError).walk(
+                (e) => e instanceof RpcRequestError
+            ) as RpcRequestError
+            expect(rpcError.code).toBe(-32602) // ValidationErrors.InvalidFields
         })
     }
 )

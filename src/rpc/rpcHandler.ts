@@ -20,7 +20,13 @@ import {
     ValidationErrors
 } from "@alto/types"
 import type { Logger, Metrics } from "@alto/utils"
-import { getNonceKeyAndSequence, isVersion06, isVersion07 } from "@alto/utils"
+import {
+    getNonceKeyAndSequence,
+    isVersion06,
+    isVersion07,
+    isVersion09,
+    validatePaymasterSignature
+} from "@alto/utils"
 import { getContract, zeroAddress } from "viem"
 import { generatePrivateKey, privateKeyToAddress } from "viem/accounts"
 import { recoverAuthorizationAddress } from "viem/utils"
@@ -133,6 +139,54 @@ export class RpcHandler {
                 `${methodName} is only available in development environment`
             )
         }
+    }
+
+    // diverges from upstream #663: ports only the 0.9 paymaster-signature
+    // check into this synchronous pre-hash step; upstream also moves the
+    // gas-field checks here and splits preMempoolChecks into
+    // validateUserOpGasPrice, while the fork keeps preMempoolChecks whole and
+    // throws ValidationErrors.InvalidFields where upstream uses
+    // ERC7769Errors.InvalidFields, see ADR 0008
+    validateUserOpFields({
+        userOp,
+        entryPoint,
+        isEstimation = false
+    }: {
+        userOp: UserOperation
+        entryPoint: Address
+        isEstimation?: boolean
+    }): [boolean, string] {
+        // diverges from upstream #663: rejects a paymasterSignature sent to an
+        // EntryPoint before 0.9 (spec D14). viem packs any present signature,
+        // "0x" included, but hashes only the magic, while those EntryPoints
+        // hash the whole paymasterAndData, so the hashes would disagree, see
+        // ADR 0008
+        if (
+            "paymasterSignature" in userOp &&
+            userOp.paymasterSignature &&
+            !isVersion09(userOp, entryPoint)
+        ) {
+            return [
+                false,
+                "paymasterSignature is only supported on EntryPoint 0.9"
+            ]
+        }
+
+        // Skip gas/field checks during estimation
+        if (isEstimation) {
+            return [true, ""]
+        }
+
+        // Validate paymaster signature for EntryPoint 0.9
+        const paymasterSignatureError = validatePaymasterSignature({
+            userOp,
+            entryPoint
+        })
+        if (paymasterSignatureError) {
+            return [false, paymasterSignatureError]
+        }
+
+        return [true, ""]
     }
 
     async preMempoolChecks(

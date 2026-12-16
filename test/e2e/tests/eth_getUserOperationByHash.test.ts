@@ -1,4 +1,4 @@
-import { http, createTestClient, zeroAddress } from "viem"
+import { http, type Hex, createTestClient, zeroAddress } from "viem"
 import {
     type EntryPointVersion,
     UserOperationNotFoundError,
@@ -11,6 +11,7 @@ import {
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts"
 import { foundry } from "viem/chains"
 import { beforeEach, describe, expect, inject, test } from "vitest"
+import { deployPaymaster } from "../src/testPaymaster.js"
 import {
     beforeEachCleanUp,
     getPimlicoClient,
@@ -184,6 +185,53 @@ describe.each([
             expect(response.entryPoint).toBe(entryPoint)
             expect(response.userOperation.factory).toBe("0x7702")
             expect(response.userOperation.factoryData).toBeUndefined()
+        })
+
+        // The 0.9 EntryPoint receives paymasterSignature packed into
+        // paymasterAndData; the lookup must split it back into the fields the
+        // client sent.
+        test("returns the sent paymasterData and paymasterSignature", async (ctx) => {
+            if (entryPointVersion !== "0.9") {
+                ctx.skip()
+            }
+
+            const paymaster = await deployPaymaster({ entryPoint, anvilRpc })
+            const smartAccountClient = await getSmartAccountClient({
+                entryPointVersion,
+                anvilRpc,
+                altoRpc
+            })
+
+            const paymasterData: Hex = "0xdeadbeef"
+            const paymasterSignature: Hex = `0x${"ab".repeat(65)}`
+
+            const hash = await smartAccountClient.sendUserOperation({
+                calls: [
+                    {
+                        to: zeroAddress,
+                        data: "0x",
+                        value: 0n
+                    }
+                ],
+                paymaster,
+                paymasterData,
+                paymasterSignature
+            } as Parameters<typeof smartAccountClient.sendUserOperation>[0])
+
+            const receipt =
+                await smartAccountClient.waitForUserOperationReceipt({ hash })
+            expect(receipt.success).toBe(true)
+
+            const response = await smartAccountClient.getUserOperation({
+                hash
+            })
+
+            expect(response.entryPoint).toBe(entryPoint)
+            expect(response.userOperation.paymaster).toBe(paymaster)
+            expect(response.userOperation.paymasterData).toBe(paymasterData)
+            expect(response.userOperation.paymasterSignature).toBe(
+                paymasterSignature
+            )
         })
     }
 )

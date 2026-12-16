@@ -6,6 +6,7 @@ import {
 } from "@alto/types"
 import { type Address, type Hex, getAddress, size } from "viem"
 import {
+    entryPoint08Address,
     entryPoint09Address,
     getUserOperationHash,
     toPackedUserOperation
@@ -18,7 +19,8 @@ import {
     getUserOpHash,
     splitPaymasterSignature09,
     toPackedUserOp,
-    toUnpackedUserOp
+    toUnpackedUserOp,
+    validatePaymasterSignature
 } from "./userop"
 
 // Importing executor/utils reaches utils/logger, which builds a Logtail
@@ -389,5 +391,64 @@ describe("splitPaymasterSignature09", () => {
             paymasterData,
             paymasterSignature: null
         })
+    })
+})
+
+describe("validatePaymasterSignature", () => {
+    const placeholderError =
+        "paymasterData incorrectly contains PAYMASTER_SIG_MAGIC signature placeholder. The actual paymaster signature must be included in userOp.paymasterSignature instead."
+
+    const withPaymasterData = (paymasterData: Hex | null) => ({
+        ...v09WithPaymaster,
+        paymasterData
+    })
+
+    test("rejects a 0.9 userOp whose paymasterData ends with the magic", () => {
+        expect(
+            validatePaymasterSignature({
+                userOp: withPaymasterData("0xdeadbeef22e325a297439656"),
+                entryPoint: entryPoint09Address
+            })
+        ).toBe(placeholderError)
+    })
+
+    // Spec D15: hex case carries no meaning, so an upper-case magic is the
+    // same placeholder.
+    test("rejects the magic in upper case", () => {
+        expect(
+            validatePaymasterSignature({
+                userOp: withPaymasterData("0xdeadbeef22E325A297439656"),
+                entryPoint: entryPoint09Address
+            })
+        ).toBe(placeholderError)
+    })
+
+    test("ignores the same data on EntryPoint 0.8", () => {
+        expect(
+            validatePaymasterSignature({
+                userOp: withPaymasterData("0xdeadbeef22e325a297439656"),
+                entryPoint: entryPoint08Address
+            })
+        ).toBeNull()
+    })
+
+    test("accepts a 0.9 userOp with empty paymasterData", () => {
+        for (const paymasterData of [null, "0x"] as const) {
+            expect(
+                validatePaymasterSignature({
+                    userOp: withPaymasterData(paymasterData),
+                    entryPoint: entryPoint09Address
+                })
+            ).toBeNull()
+        }
+    })
+
+    test("accepts paymasterData shorter than the magic", () => {
+        expect(
+            validatePaymasterSignature({
+                userOp: withPaymasterData("0x22e325a2974396"),
+                entryPoint: entryPoint09Address
+            })
+        ).toBeNull()
     })
 })

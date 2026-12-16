@@ -105,6 +105,15 @@ export async function addToMempoolIfValid({
 }): Promise<{ userOpHash: Hex; result: "added" | "queued" }> {
     rpcHandler.ensureEntryPointIsSupported(entryPoint)
 
+    // Validate userOp fields (sync - fail fast before expensive async checks)
+    const [fieldsValid, fieldsError] = rpcHandler.validateUserOpFields({
+        userOp,
+        entryPoint
+    })
+    if (!fieldsValid) {
+        throw new RpcError(fieldsError, ValidationErrors.InvalidFields)
+    }
+
     const logCtx = { sender: userOp.sender, apiVersion, boost }
 
     // Compute the hash first so cap-check rejections can be properly attributed.
