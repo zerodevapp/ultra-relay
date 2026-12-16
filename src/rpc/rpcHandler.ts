@@ -156,6 +156,19 @@ export class RpcHandler {
         entryPoint: Address
         isEstimation?: boolean
     }): [boolean, string] {
+        // Check for 0x7702 factory without eip7702Auth
+        if (
+            !userOp.eip7702Auth &&
+            isVersion07(userOp) &&
+            (userOp.factory === "0x7702" ||
+                userOp.factory === "0x7702000000000000000000000000000000000000")
+        ) {
+            return [
+                false,
+                "Invalid EIP-7702 userOperation: factory is 0x7702 but eip7702Auth is not provided."
+            ]
+        }
+
         // diverges from upstream #663: rejects a paymasterSignature sent to an
         // EntryPoint before 0.9 (spec D14). viem packs any present signature,
         // "0x" included, but hashes only the magic, while those EntryPoints
@@ -375,11 +388,12 @@ export class RpcHandler {
         if (
             isVersion07(userOp) &&
             userOp.factory !== "0x7702" &&
+            userOp.factory !== "0x7702000000000000000000000000000000000000" &&
             userOp.factory !== null
         ) {
             return [
                 false,
-                "Invalid EIP-7702 authorization: UserOperation cannot contain factory that is neither null or 0x7702."
+                "Invalid EIP-7702 authorization: factory must be null or 0x7702."
             ]
         }
 

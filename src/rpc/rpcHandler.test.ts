@@ -1,5 +1,10 @@
-import type { UserOperation09 } from "@alto/types"
-import { type Hex, getAddress } from "viem"
+import { readFileSync } from "node:fs"
+import {
+    type UserOperation07,
+    type UserOperation09,
+    userOperationSchema
+} from "@alto/types"
+import { type Address, type Hex, getAddress } from "viem"
 import {
     entryPoint07Address,
     entryPoint08Address,
@@ -39,7 +44,78 @@ const userOp: UserOperation09 = {
 
 const paymasterSignature65: Hex = `0x${"ab".repeat(65)}`
 
+const hashingFixture: {
+    entries: {
+        id: string
+        entryPoint: Address
+        userOp: Record<string, unknown>
+    }[]
+} = JSON.parse(
+    readFileSync(
+        new URL("../utils/__fixtures__/userOpHashing.json", import.meta.url),
+        "utf8"
+    )
+)
+
+// A hashing fixture entry's userOp, as the RPC schema would parse it.
+const getFixtureEntry = (id: string) => {
+    const entry = hashingFixture.entries.find(
+        (candidate) => candidate.id === id
+    )
+    if (!entry) {
+        throw new Error(`hashing fixture entry ${id} missing`)
+    }
+    return {
+        entryPoint: entry.entryPoint,
+        userOp: userOperationSchema.parse(entry.userOp) as UserOperation07
+    }
+}
+
 describe("validateUserOpFields", () => {
+    // The hashing fixture marks this entry "rejected": an already-delegated
+    // sender with the 0x7702 marker and no eip7702Auth would be hashed with
+    // the bare marker, while the EntryPoint hashes its real delegate.
+    describe("0x7702 factory without eip7702Auth (upstream #712)", () => {
+        const delegated = getFixtureEntry("v08-7702-short-no-auth-delegated")
+        const withAuth = getFixtureEntry("v08-7702-short-no-data-auth")
+        const factories = [
+            "0x7702",
+            "0x7702000000000000000000000000000000000000"
+        ] as const
+        const cases = factories.flatMap((factory) =>
+            [false, true].map((isEstimation) => ({ factory, isEstimation }))
+        )
+
+        test.each(cases)(
+            "rejects factory $factory (isEstimation: $isEstimation)",
+            ({ factory, isEstimation }) => {
+                expect(
+                    rpcHandler.validateUserOpFields({
+                        userOp: { ...delegated.userOp, factory },
+                        entryPoint: delegated.entryPoint,
+                        isEstimation
+                    })
+                ).toEqual([
+                    false,
+                    "Invalid EIP-7702 userOperation: factory is 0x7702 but eip7702Auth is not provided."
+                ])
+            }
+        )
+
+        test.each(cases)(
+            "accepts factory $factory with an eip7702Auth (isEstimation: $isEstimation)",
+            ({ factory, isEstimation }) => {
+                expect(
+                    rpcHandler.validateUserOpFields({
+                        userOp: { ...withAuth.userOp, factory },
+                        entryPoint: withAuth.entryPoint,
+                        isEstimation
+                    })
+                ).toEqual([true, ""])
+            }
+        )
+    })
+
     describe("paymaster signature placeholder (upstream #663)", () => {
         const withPlaceholder = {
             ...userOp,

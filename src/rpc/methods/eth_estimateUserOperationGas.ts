@@ -278,9 +278,6 @@ export const ethEstimateUserOperationGasHandler = createMethodHandler({
         } = rpcHandler.config
 
         // Validate userOp fields (sync - fail fast before async checks)
-        // diverges from upstream #663: upstream wires estimation in #712; the
-        // fork calls it now so that spec D14 also holds for estimation, see
-        // ADR 0008
         const [fieldsValid, fieldsError] = rpcHandler.validateUserOpFields({
             userOp,
             entryPoint,

@@ -50,12 +50,19 @@ const toCases = (versions: FixtureEntry["entryPointVersion"][]) =>
         .filter((entry) => versions.includes(entry.entryPointVersion))
         .map((entry) => ({ id: entry.id, entry }))
 
-// True when the entry still flags its expected change to `output` as a
-// regression that this PR has to resolve.
-const hasRegressionOn = (entry: FixtureEntry, output: string) =>
+// True when the entry flags its expected change to `output` as one of `kinds`.
+const hasChangeOn = ({
+    entry,
+    output,
+    kinds
+}: {
+    entry: FixtureEntry
+    output: string
+    kinds: FixtureEntry["expectedChanges"][number]["kind"][]
+}) =>
     entry.expectedChanges.some(
         (change) =>
-            change.kind === "regression" && change.outputs.includes(output)
+            kinds.includes(change.kind) && change.outputs.includes(output)
     )
 
 describe("userOp hashing fixture", () => {
@@ -111,11 +118,17 @@ describe("userOp hashing fixture", () => {
         }
     )
 
-    // Entries whose #604 change on userOpHash is still flagged "regression"
-    // (v08-7702-short-no-auth-delegated) are resolved in Task 11 (upstream #712).
+    // Entries whose #604 change on userOpHash is flagged "rejected"
+    // (v08-7702-short-no-auth-delegated) are never hashed: upstream #712
+    // (ZER-1451) rejects them at ingress, see src/rpc/rpcHandler.test.ts.
     test.each(
         toCases(["0.8"]).filter(
-            ({ entry }) => !hasRegressionOn(entry, "userOpHash")
+            ({ entry }) =>
+                !hasChangeOn({
+                    entry,
+                    output: "userOpHash",
+                    kinds: ["regression", "rejected"]
+                })
         )
     )(
         "$id: 0.8 hash matches the EntryPoint's recorded hash offline",
@@ -168,12 +181,18 @@ describe("userOp hashing fixture", () => {
             "v08-7702-short-no-data-auth"
         ])
 
-        const regressions = fixture.entries.flatMap((entry) =>
-            entry.expectedChanges
-                .filter((change) => change.kind === "regression")
-                .map(() => entry.id)
-        )
-        expect(regressions).toEqual(["v08-7702-short-no-auth-delegated"])
+        const idsWithChangeKind = (
+            kind: FixtureEntry["expectedChanges"][number]["kind"]
+        ) =>
+            fixture.entries.flatMap((entry) =>
+                entry.expectedChanges
+                    .filter((change) => change.kind === kind)
+                    .map(() => entry.id)
+            )
+        expect(idsWithChangeKind("regression")).toEqual([])
+        expect(idsWithChangeKind("rejected")).toEqual([
+            "v08-7702-short-no-auth-delegated"
+        ])
     })
 
     test("short 0x7702 factory survives parsing", () => {

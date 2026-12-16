@@ -12,10 +12,14 @@ import {
 import { encodeUserOp } from "@alto/utils/preVerificationGasCalulator"
 import { deepHexlify, getUserOpHash, toPackedUserOp } from "@alto/utils/userop"
 import {
+    http,
     type Address,
+    BaseError,
     type ContractFunctionArgs,
     type Hex,
+    RpcRequestError,
     concat,
+    createClient,
     maxUint128,
     maxUint192,
     maxUint256,
@@ -179,11 +183,11 @@ const shortFactoryPacking: ExpectedChange = {
     reason: "upstream keeps the 2-byte 0x7702 factory when there is no factory data; we pad to 20 bytes. The EntryPoint reads both as the 7702 marker, so the hash must not change."
 }
 
-const delegatedHashRegression: ExpectedChange = {
+const delegatedHashRejected: ExpectedChange = {
     upstream: "#604",
     outputs: ["userOpHash"],
-    kind: "regression",
-    reason: "viem hashes the bare 20-byte marker when no authorization is passed; the EntryPoint hashes the sender's actual delegate. Likely PR 2 regression for already-delegated 7702 accounts; resolve before merging PR 2, do not re-record."
+    kind: "rejected",
+    reason: "rejected at ingress by upstream #712 (validateUserOpFields) before it is hashed; the recorded hash is the EntryPoint's and stays"
 }
 
 const samples: Sample[] = [
@@ -303,7 +307,7 @@ const samples: Sample[] = [
                 "0.8"
             ).toLowerCase() as Hex
         ]),
-        expectedChanges: [shortFactoryPacking, delegatedHashRegression]
+        expectedChanges: [shortFactoryPacking, delegatedHashRejected]
     }
 ]
 
@@ -405,15 +409,19 @@ function getEntryPointUserOpHash(entry: FixtureEntry): Promise<Hex> {
     })
 }
 
-// True when the entry still flags its expected change to `output` as a
-// regression that this PR has to resolve.
-const hasRegressionOn = (
-    entry: FixtureEntry,
+// True when the entry flags its expected change to `output` as one of `kinds`.
+const hasChangeOn = ({
+    entry,
+    output,
+    kinds
+}: {
+    entry: FixtureEntry
     output: ExpectedChange["outputs"][number]
-) =>
+    kinds: ExpectedChange["kind"][]
+}) =>
     entry.expectedChanges.some(
         (change) =>
-            change.kind === "regression" && change.outputs.includes(output)
+            kinds.includes(change.kind) && change.outputs.includes(output)
     )
 
 if (recording) {
@@ -455,14 +463,19 @@ if (recording) {
         }
     )
 
-    // Entries whose #604 change on userOpHash is still flagged "regression"
-    // (v08-7702-short-no-auth-delegated) are resolved in Task 11 (upstream #712).
+    // Entries whose #604 change on userOpHash is flagged "rejected"
+    // (v08-7702-short-no-auth-delegated) are never hashed: upstream #712
+    // (ZER-1451) rejects them at ingress, checked below.
     test.each(
         toCases(
             fixture.entries.filter(
                 (entry) =>
                     entry.entryPointVersion === "0.8" &&
-                    !hasRegressionOn(entry, "userOpHash")
+                    !hasChangeOn({
+                        entry,
+                        output: "userOpHash",
+                        kinds: ["regression", "rejected"]
+                    })
             )
         )
     )("today's 0.8 getUserOpHash matches the fixture (%s)", (_id, entry) => {
@@ -474,4 +487,42 @@ if (recording) {
 
         expect(userOpHash).toBe(entry.expected.userOpHash)
     })
+
+    const altoClient = createClient({ transport: http(inject("altoRpc")) })
+
+    test.each(
+        toCases(
+            fixture.entries.filter((entry) =>
+                hasChangeOn({
+                    entry,
+                    output: "userOpHash",
+                    kinds: ["rejected"]
+                })
+            )
+        )
+    )(
+        "eth_sendUserOperation rejects the fixture before hashing it (%s)",
+        async (_id, entry) => {
+            try {
+                await altoClient.request({
+                    method: "eth_sendUserOperation",
+                    params: [entry.userOp, entry.entryPoint]
+                })
+                expect.fail("Must throw")
+            } catch (err) {
+                expect(err).toBeInstanceOf(BaseError)
+                const error = err as BaseError
+
+                expect(error.details).toBe(
+                    "Invalid EIP-7702 userOperation: factory is 0x7702 but eip7702Auth is not provided."
+                )
+
+                const rpcError = error.walk(
+                    (e) => e instanceof RpcRequestError
+                ) as RpcRequestError
+                expect(rpcError).toBeInstanceOf(RpcRequestError)
+                expect(rpcError.code).toBe(-32602) // ValidationErrors.InvalidFields
+            }
+        }
+    )
 }
