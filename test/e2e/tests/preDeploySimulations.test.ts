@@ -239,7 +239,9 @@ describe("pre-deploy simulations script", () => {
     // body on as the error's details.
     test("keeps the URL parts an RPC echoes back out of the error output", async () => {
         const server = createServer((request, response) => {
-            response.writeHead(404, { "content-type": "text/html" })
+            // text/plain, not text/html: echoing the request into an HTML page
+            // is reflected XSS to CodeQL; viem reads either body as text
+            response.writeHead(404, { "content-type": "text/plain" })
             response.end(
                 `The requested URL ${request.url} was not found (authorization ${request.headers.authorization})`
             )
