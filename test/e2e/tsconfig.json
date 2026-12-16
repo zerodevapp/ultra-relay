@@ -25,6 +25,7 @@
         // them through the @alto/* aliases in vitest.config.ts.
         "tests/userOpHashing.test.ts",
         "tests/entryPointDepositSlot.test.ts",
+        "tests/preDeploySimulations.test.ts",
     ],
     //"files": ["./hardhat.config.ts"],
     "ts-node": {
