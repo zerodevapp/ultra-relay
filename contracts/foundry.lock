@@ -14,6 +14,9 @@
   "lib/account-abstraction-v8": {
     "rev": "4cbc06072cdc19fd60f285c5997f4f7f57a588de"
   },
+  "lib/account-abstraction-v9": {
+    "rev": "b36a1ed52ae00da6f8a4c8d50181e2877e4fa410"
+  },
   "lib/bulk": {
     "rev": "f56b52c24ea900a038ae5e292ff623df1e53ea59"
   },

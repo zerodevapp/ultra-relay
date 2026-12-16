@@ -2,7 +2,7 @@ import { deepHexlify } from "permissionless"
 import {
     http,
     type Address,
-    type BaseError,
+    BaseError,
     type Hex,
     RpcRequestError,
     createPublicClient,
@@ -17,7 +17,8 @@ import {
     createBundlerClient,
     entryPoint06Address,
     entryPoint07Address,
-    entryPoint08Address
+    entryPoint08Address,
+    entryPoint09Address
 } from "viem/account-abstraction"
 import { generatePrivateKey, privateKeyToAddress } from "viem/accounts"
 import { foundry } from "viem/chains"
@@ -46,6 +47,10 @@ describe.each([
     {
         entryPoint: entryPoint08Address,
         entryPointVersion: "0.8" as EntryPointVersion
+    },
+    {
+        entryPoint: entryPoint09Address,
+        entryPointVersion: "0.9" as EntryPointVersion
     }
 ])(
     "$entryPointVersion supports eth_estimateUserOperationGas",
@@ -489,6 +494,68 @@ describe.each([
                 "Invalid EIP-7702 authorization: Cannot delegate to the zero address."
             )
         })
+
+        // Skip for v0.6 - doesn't have factory field. test.each gets no test
+        // context in this vitest version, hence skipIf.
+        test.skipIf(entryPointVersion === "0.6").each([
+            {
+                testName: "short form (0x7702)",
+                factory: "0x7702" as Hex
+            },
+            {
+                testName:
+                    "zero-padded form (0x7702000000000000000000000000000000000000)",
+                factory: "0x7702000000000000000000000000000000000000" as Hex
+            }
+        ])(
+            "Should reject estimation with factory $testName but no eip7702Auth",
+            async ({ factory }) => {
+                const bundlerClient = createBundlerClient({
+                    chain: foundry,
+                    transport: http(altoRpc)
+                })
+
+                const smartAccountClient = await getSmartAccountClient({
+                    entryPointVersion,
+                    anvilRpc,
+                    altoRpc
+                })
+
+                const op = (await smartAccountClient.prepareUserOperation({
+                    calls: [
+                        {
+                            to: zeroAddress,
+                            data: "0x"
+                        }
+                    ]
+                })) as UserOperation
+
+                // Set factory to 0x7702 without providing eip7702Auth
+                op.factory = factory
+                op.factoryData = undefined
+
+                try {
+                    await bundlerClient.estimateUserOperationGas({
+                        ...op,
+                        entryPointAddress: entryPoint
+                    })
+                    expect.fail("Must throw")
+                } catch (err) {
+                    expect(err).toBeInstanceOf(BaseError)
+                    const error = err as BaseError
+
+                    expect(error.details).toMatch(
+                        /factory is 0x7702 but eip7702Auth is not provided/i
+                    )
+
+                    const rpcError = error.walk(
+                        (e) => e instanceof RpcRequestError
+                    ) as RpcRequestError
+                    expect(rpcError).toBeDefined()
+                    expect(rpcError.code).toBe(-32602) // ValidationErrors.InvalidFields
+                }
+            }
+        )
 
         test("Should throw AA25 when estimating userOp with nonce + 1", async () => {
             const smartAccountClient = await getSmartAccountClient({

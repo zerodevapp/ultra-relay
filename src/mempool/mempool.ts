@@ -4,7 +4,6 @@ import {
     type Address,
     EntryPointV06Abi,
     EntryPointV07Abi,
-    type EntryPointVersion,
     type InterfaceValidator,
     type ReferencedCodeHashes,
     type RejectedUserOp,
@@ -23,9 +22,9 @@ import {
     getNonceKeyAndSequence,
     getSerializedHandleOpsTx,
     getUserOpHash,
+    getViemEntryPointVersion,
     isVersion06,
     isVersion07,
-    isVersion08,
     jsonStringifyWithBigint,
     minBigInt,
     scaleBigIntByPercent,
@@ -310,6 +309,8 @@ export class Mempool {
         const [success, failureReason] = await this.add(userOp, entryPoint, {
             receivedAt: userOpInfo.receivedAt,
             reentry: true,
+            // diverges from upstream #643: upstream passes the whole userOpInfo; we pass only the hash so the fork's add() signature stays, see ADR 0008
+            userOpHash,
             submissionAttempts: counted
                 ? submissionAttempts + 1
                 : submissionAttempts
@@ -516,20 +517,23 @@ export class Mempool {
             referencedContracts,
             receivedAt,
             reentry,
-            submissionAttempts = 0
+            submissionAttempts = 0,
+            userOpHash: knownUserOpHash
         }: {
             referencedContracts?: ReferencedCodeHashes
             receivedAt?: number
             reentry?: boolean
             submissionAttempts?: number
+            userOpHash?: Hex
         } = {}
     ): Promise<[boolean, string]> {
-        const userOpHash = await getUserOpHash({
-            userOp,
-            entryPointAddress: entryPoint,
-            chainId: this.config.chainId,
-            publicClient: this.config.publicClient
-        })
+        const userOpHash =
+            knownUserOpHash ??
+            getUserOpHash({
+                userOp,
+                entryPointAddress: entryPoint,
+                chainId: this.config.chainId
+            })
 
         // Check if the exact same userOperation is already in the mempool.
         if (await this.store.isInMempool({ userOpHash, entryPoint })) {
@@ -1042,14 +1046,10 @@ export class Mempool {
                 }
 
                 // Derive version
-                let version: EntryPointVersion
-                if (isVersion08(firstOp.userOp, entryPoint)) {
-                    version = "0.8"
-                } else if (isVersion07(firstOp.userOp)) {
-                    version = "0.7"
-                } else {
-                    version = "0.6"
-                }
+                const version = getViemEntryPointVersion(
+                    firstOp.userOp,
+                    entryPoint
+                )
 
                 // Setup for next bundle
                 const currentBundle: UserOperationBundle = {

@@ -1,13 +1,14 @@
 import type { Logger } from "pino"
 import type { Hex, PublicClient, TransactionReceipt } from "viem"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { SubmittedBundleInfo } from "../types/mempool"
 import { getBundleStatus } from "./getBundleStatus"
 
 // Stubbed so the test does not need real EntryPoint logs to parse.
-vi.mock("../utils/userop", () => ({
-    parseUserOpReceipt: (userOpHash: Hex) => ({ userOpHash })
+const { parseUserOpReceipt } = vi.hoisted(() => ({
+    parseUserOpReceipt: vi.fn((userOpHash: Hex) => ({ userOpHash }))
 }))
+vi.mock("../utils/userop", () => ({ parseUserOpReceipt }))
 
 const hash = (n: number) => `0x${n.toString(16).padStart(64, "0")}` as Hex
 
@@ -58,6 +59,11 @@ const makeClient = (receipts: Partial<Record<Hex, TransactionReceipt>>) => {
 const logger = {} as unknown as Logger
 
 describe("getBundleStatus", () => {
+    // Back to the stub's own implementation after a test overrides it.
+    afterEach(() => {
+        parseUserOpReceipt.mockReset()
+    })
+
     it("returns the receipt when the current hash was included", async () => {
         const receipt = makeReceipt(CURRENT, "success")
         const { publicClient, getTransactionReceipt } = makeClient({
@@ -143,6 +149,49 @@ describe("getBundleStatus", () => {
         ])
         expect(result.receipt).toBe(receipt)
         expect(getTransactionReceipt).toHaveBeenCalledTimes(1)
+    })
+
+    // The EntryPoint emits a userOp's event under its own hash; when ours
+    // differs, parseUserOpReceipt finds no event and throws.
+    it("keeps the other userOps' receipts when one has no UserOperationEvent", async () => {
+        const UNMATCHED = hash(11)
+        const receipt = makeReceipt(CURRENT, "success")
+        const { publicClient } = makeClient({ [CURRENT]: receipt })
+        const parseError = new Error("fatal: no UserOpEvent in logs")
+        parseUserOpReceipt.mockImplementation((userOpHash: Hex) => {
+            if (userOpHash === UNMATCHED) {
+                throw parseError
+            }
+            return { userOpHash }
+        })
+        const error = vi.fn()
+
+        const result = await getBundleStatus({
+            submittedBundle: makeSubmittedBundle(
+                CURRENT,
+                [],
+                [USER_OP, UNMATCHED, OTHER_USER_OP]
+            ),
+            publicClient,
+            logger: { error } as unknown as Logger
+        })
+
+        if (result.status !== "included") {
+            throw new Error(`expected included, got ${result.status}`)
+        }
+        expect(Object.keys(result.userOpReceipts)).toEqual([
+            USER_OP,
+            OTHER_USER_OP
+        ])
+        expect(error).toHaveBeenCalledTimes(1)
+        expect(error).toHaveBeenCalledWith(
+            {
+                err: parseError,
+                userOpHash: UNMATCHED,
+                transactionHash: CURRENT
+            },
+            expect.stringContaining("no UserOperationEvent")
+        )
     })
 
     it("returns not_found and fetches one receipt per hash", async () => {

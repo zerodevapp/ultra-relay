@@ -1,0 +1,2 @@
+service,chainId,rpcUrlEnv,utilityAddress,deterministicDeployer,addressesInConfig
+example-relay-sepolia,11155111,EXAMPLE_RELAY_SEPOLIA_RPC_URL,0x0000000000000000000000000000000000000001,,no

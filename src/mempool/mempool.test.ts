@@ -15,6 +15,7 @@ import type { Metrics } from "@alto/utils"
 import {
     getAddressFromInitCodeOrPaymasterAndData,
     getSerializedHandleOpsTx,
+    getUserOpHash,
     scaleBigIntByPercent
 } from "@alto/utils"
 import { type Hex, getAddress, size, toHex } from "viem"
@@ -57,6 +58,7 @@ vi.hoisted(() => {
 const ENTRY_POINT_V06 = "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789" as Address
 const ENTRY_POINT_V07 = "0x0000000071727De22E5E9d8BAf0edAc6f37da032" as Address
 const ENTRY_POINT_V08 = "0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108" as Address
+const ENTRY_POINT_V09 = "0x433709009B8330FDa32311DF1C2AFA402eD8D009" as Address
 const BENEFICIARY = "0x2222222222222222222222222222222222222222" as Address
 const CHAIN_ID = 42161
 
@@ -585,13 +587,14 @@ describe("fixture preconditions", () => {
     // Map indexed by it (createMempoolStore.ts:43,104) and the redis key names
     // embed it verbatim (:77-79). A non-canonical spelling would either miss
     // the handler lookup outright or split one entry point's data across two
-    // keys. Version selection is NOT at risk here — isVersion08 tests
-    // startsWith("0x4337") (utils/userop.ts:46-51), which is digit-only and so
-    // case-invariant.
+    // keys. Version selection is NOT at risk here — isVersion08 and
+    // isVersion09 test startsWith("0x433708") and startsWith("0x433709")
+    // (utils/userop.ts:50-63), which are digit-only and so case-invariant.
     it("spells every entry point in canonical checksummed form", () => {
         expect(getAddress(ENTRY_POINT_V06)).toBe(ENTRY_POINT_V06)
         expect(getAddress(ENTRY_POINT_V07)).toBe(ENTRY_POINT_V07)
         expect(getAddress(ENTRY_POINT_V08)).toBe(ENTRY_POINT_V08)
+        expect(getAddress(ENTRY_POINT_V09)).toBe(ENTRY_POINT_V09)
     })
 
     // Pins the V0.7 fixture the later version tests build on, and pins it to
@@ -1817,8 +1820,8 @@ describe("Mempool.getBundles", () => {
         })
 
         // One fixture, two entry points: isVersion08 selects purely on the
-        // address starting 0x4337 (utils/userop.ts:46-51), so the label moves
-        // and the packing does not.
+        // address starting 0x433708 (utils/userop.ts:50-55), so the label
+        // moves and the packing does not.
         it.each([
             { entryPoint: ENTRY_POINT_V07, version: "0.7" },
             { entryPoint: ENTRY_POINT_V08, version: "0.8" }
@@ -1847,6 +1850,23 @@ describe("Mempool.getBundles", () => {
                 expect(await outstandingIds(store, entryPoint)).toEqual([])
             }
         )
+
+        // The bundle version picks the filterOps contract and the simulation
+        // overrides, so a 0.9 bundle labelled 0.8 would simulate against the
+        // wrong EntryPoint.
+        it("a 0.9 bundle carries version 0.9", async () => {
+            const { mempool } = await harnessSeededWith(
+                [makeUserOpInfoV07(1)],
+                makeConfig({ entrypoints: [ENTRY_POINT_V09] }),
+                ENTRY_POINT_V09
+            )
+
+            const bundles = await mempool.getBundles()
+
+            expect(bundleIds(bundles)).toEqual([[1]])
+            expect(bundles[0].version).toBe("0.9")
+            expect(bundles[0].entryPoint).toBe(ENTRY_POINT_V09)
+        })
 
         // Synthetic test data. r and s are placeholders, signed by no key and
         // broadcast nowhere; the object exists only to make userOp.eip7702Auth
@@ -2830,6 +2850,42 @@ describe("Mempool.resubmitUserOps", () => {
         expect("dispatchedAt" in restored).toBe(false)
         expect("walletAcquiredAt" in restored).toBe(false)
         expect("submittedAt" in restored).toBe(false)
+    })
+
+    it("resubmitUserOps keeps the stored userOpHash", async () => {
+        const monitor = { setUserOpStatus: vi.fn() } as unknown as Monitor
+        const eventManager = {
+            emitAddedToMempool: vi.fn()
+        } as unknown as EventManager
+        const { mempool, store } = makeHarness({
+            config: makeConfig(),
+            monitor,
+            eventManager
+        })
+        const storedHash = `0x${"11".repeat(32)}` as Hex
+        const userOpInfo: UserOpInfo = {
+            ...makeUserOpInfoV06(1),
+            userOpHash: storedHash
+        }
+        const recomputed = getUserOpHash({
+            userOp: userOpInfo.userOp,
+            entryPointAddress: ENTRY_POINT_V06,
+            chainId: CHAIN_ID
+        })
+        expect(recomputed).not.toBe(storedHash)
+        await store.addProcessing({ entryPoint: ENTRY_POINT_V06, userOpInfo })
+
+        await mempool.resubmitUserOps({
+            userOps: [userOpInfo],
+            entryPoint: ENTRY_POINT_V06,
+            reason: "test"
+        })
+
+        const hashes = (await store.dumpOutstanding(ENTRY_POINT_V06)).map(
+            (info) => info.userOpHash
+        )
+        expect(hashes).toEqual([storedHash])
+        expect(hashes).not.toContain(recomputed)
     })
 
     // The drop after a refused re-add is launched without await. A rejected
@@ -4005,7 +4061,7 @@ describe("isolation and successor hold", () => {
             reason: "sibling_op_reverted"
         })
 
-        // 2. add() recomputes the hash, so the records are told apart by
+        // 2. The records are told apart by
         // sender.
         const bundles = await mempool.getBundles()
         expect(

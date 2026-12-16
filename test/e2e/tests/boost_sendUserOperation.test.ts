@@ -12,7 +12,8 @@ import {
     type UserOperation,
     entryPoint06Address,
     entryPoint07Address,
-    entryPoint08Address
+    entryPoint08Address,
+    entryPoint09Address
 } from "viem/account-abstraction"
 import { foundry } from "viem/chains"
 import { beforeEach, describe, expect, inject, test } from "vitest"
@@ -36,6 +37,10 @@ describe.each([
     {
         entryPoint: entryPoint08Address,
         entryPointVersion: "0.8" as EntryPointVersion
+    },
+    {
+        entryPoint: entryPoint09Address,
+        entryPointVersion: "0.9" as EntryPointVersion
     }
 ])(
     "$entryPointVersion supports boost_sendUserOperation",
@@ -410,3 +415,48 @@ describe.each([
         })
     }
 )
+
+describe("0.9 boost_sendUserOperation paymaster guard", () => {
+    const anvilRpc = inject("anvilRpc")
+    const altoRpc = inject("altoRpc")
+
+    beforeEach(async () => {
+        await beforeEachCleanUp({ anvilRpc, altoRpc })
+    })
+
+    // The bundler pays a boosted userOp's gas, so no paymaster field may be
+    // set, the 0.9 paymasterSignature included.
+    test("Should reject boosted userOperation with a paymasterSignature", async () => {
+        const client = await getSmartAccountClient({
+            entryPointVersion: "0.9",
+            anvilRpc,
+            altoRpc
+        })
+
+        const op = (await client.prepareUserOperation({
+            calls: [
+                {
+                    to: "0x23B608675a2B2fB1890d3ABBd85c5775c51691d5",
+                    value: parseEther("0.15"),
+                    data: "0x"
+                }
+            ]
+        })) as UserOperation<"0.9">
+
+        op.maxFeePerGas = 0n
+        op.maxPriorityFeePerGas = 0n
+        op.paymasterSignature = `0x${"ab".repeat(65)}`
+        op.signature = await client.account.signUserOperation(op)
+
+        await expect(
+            client.request({
+                // @ts-ignore
+                method: "boost_sendUserOperation",
+                // @ts-ignore
+                params: [deepHexlify(op), entryPoint09Address]
+            })
+        ).rejects.toThrow(
+            "Paymaster is not supported for boosted user operations. All paymaster fields must be empty"
+        )
+    })
+})

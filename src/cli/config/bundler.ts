@@ -5,7 +5,7 @@ import {
     commaSeperatedAddressPattern,
     hexData32Schema
 } from "@alto/types"
-import { type Hex, parseGwei } from "viem"
+import { type Address, type Hex, parseGwei } from "viem"
 import { type Account, privateKeyToAccount } from "viem/accounts"
 import { z } from "zod"
 
@@ -284,6 +284,10 @@ export const gasEstimationArgsSchema = z.object({
         (v) => (v === "" ? undefined : v),
         addressSchema.optional()
     ),
+    "entrypoint-simulation-contract-v9": z.preprocess(
+        (v) => (v === "" ? undefined : v),
+        addressSchema.optional()
+    ),
     "binary-search-tolerance-delta": z
         .string()
         .transform((val) => BigInt(val))
@@ -382,15 +386,52 @@ export type IOptionsInput = z.input<typeof optionArgsSchema>
 export type IRedisArgs = z.infer<typeof redisArgsSchema>
 export type IRedisArgsInput = z.input<typeof redisArgsSchema>
 
-export const optionArgsSchema = z.object({
-    ...bundlerArgsSchema.shape,
-    ...compatibilityArgsSchema.shape,
-    ...logArgsSchema.shape,
-    ...serverArgsSchema.shape,
-    ...rpcArgsSchema.shape,
-    ...debugArgsSchema.shape,
-    ...gasEstimationArgsSchema.shape,
-    ...executorArgsSchema.shape,
-    ...mempoolArgsSchema.shape,
-    ...redisArgsSchema.shape
-})
+// diverges from upstream #655: upstream starts and drops every 0.9 userOperation
+// in this configuration, see ADR 0008. The real 0.9 EntryPoint's handleOps
+// requires msg.sender == tx.origin, and only the code override removes that
+// guard from the simulation contract's call.
+export function entryPoint09CodeOverrideIssue({
+    entrypoints,
+    codeOverrideSupport
+}: {
+    entrypoints: Address[]
+    codeOverrideSupport: boolean
+}): string | null {
+    if (codeOverrideSupport) {
+        return null
+    }
+    const entryPoint09 = entrypoints.find((address) =>
+        address.toLowerCase().startsWith("0x433709")
+    )
+    if (!entryPoint09) {
+        return null
+    }
+    return `entrypoints includes EntryPoint 0.9 (${entryPoint09}), which requires code-override-support: the real 0.9 EntryPoint rejects calls from the simulation contract without it`
+}
+
+export const optionArgsSchema = z
+    .object({
+        ...bundlerArgsSchema.shape,
+        ...compatibilityArgsSchema.shape,
+        ...logArgsSchema.shape,
+        ...serverArgsSchema.shape,
+        ...rpcArgsSchema.shape,
+        ...debugArgsSchema.shape,
+        ...gasEstimationArgsSchema.shape,
+        ...executorArgsSchema.shape,
+        ...mempoolArgsSchema.shape,
+        ...redisArgsSchema.shape
+    })
+    .superRefine((args, ctx) => {
+        const issue = entryPoint09CodeOverrideIssue({
+            entrypoints: args.entrypoints,
+            codeOverrideSupport: args["code-override-support"]
+        })
+        if (issue) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["code-override-support"],
+                message: issue
+            })
+        }
+    })

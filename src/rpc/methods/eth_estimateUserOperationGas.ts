@@ -11,7 +11,12 @@ import {
     calcExecutionPvgComponent,
     calcL2PvgComponent
 } from "../../utils/preVerificationGasCalulator"
-import { deepHexlify, isVersion06, isVersion07 } from "../../utils/userop"
+import {
+    deepHexlify,
+    dropNullPaymasterSignature,
+    isVersion06,
+    isVersion07
+} from "../../utils/userop"
 import { createMethodHandler } from "../createMethodHandler"
 import { getEntryPointDepositOverride } from "../estimation/utils"
 import type { RpcHandler } from "../rpcHandler"
@@ -267,8 +272,12 @@ export const ethEstimateUserOperationGasHandler = createMethodHandler({
     method: "eth_estimateUserOperationGas",
     schema: estimateUserOperationGasSchema,
     handler: async ({ rpcHandler, apiVersion, params }) => {
-        const [userOp, entryPoint, stateOverrides] = params
+        const [receivedUserOp, entryPoint, stateOverrides] = params
         rpcHandler.ensureEntryPointIsSupported(entryPoint)
+        const userOp = dropNullPaymasterSignature({
+            userOp: receivedUserOp,
+            entryPoint
+        })
 
         // Extract all config values at the beginning
         const {
@@ -277,6 +286,16 @@ export const ethEstimateUserOperationGasHandler = createMethodHandler({
             v6PreVerificationGasLimitMultiplier
         } = rpcHandler.config
 
+        // Validate userOp fields (sync - fail fast before async checks)
+        const [fieldsValid, fieldsError] = rpcHandler.validateUserOpFields({
+            userOp,
+            entryPoint,
+            isEstimation: true
+        })
+        if (!fieldsValid) {
+            throw new RpcError(fieldsError, ValidationErrors.InvalidFields)
+        }
+
         // Execute multiple async operations in parallel
         const [
             [validEip7702Auth, validEip7702AuthError],
@@ -284,7 +303,8 @@ export const ethEstimateUserOperationGasHandler = createMethodHandler({
             l2GasComponent
         ] = await Promise.all([
             rpcHandler.validateEip7702Auth({
-                userOp
+                userOp,
+                validateSignature: false
             }),
             getGasEstimates({
                 rpcHandler,

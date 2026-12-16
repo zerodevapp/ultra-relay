@@ -5,6 +5,8 @@ import {
     type UserOperation,
     type UserOperation06,
     type UserOperation07,
+    type UserOperation08,
+    type UserOperation09,
     type UserOperationBundle
 } from "@alto/types"
 import {
@@ -201,13 +203,27 @@ const getFilterOpsResult = async ({
     // Create promises for parallel execution
     let data: Hex
     switch (version) {
+        case "0.9": {
+            data = encodeFunctionData({
+                abi: pimlicoSimulationsAbi,
+                functionName: "filterOps09",
+                args: [
+                    userOps.map(({ userOp }) =>
+                        toPackedUserOp(userOp as UserOperation09)
+                    ),
+                    beneficiary,
+                    entryPoint
+                ]
+            })
+            break
+        }
         case "0.8": {
             data = encodeFunctionData({
                 abi: pimlicoSimulationsAbi,
                 functionName: "filterOps08",
                 args: [
                     userOps.map(({ userOp }) =>
-                        toPackedUserOp(userOp as UserOperation07)
+                        toPackedUserOp(userOp as UserOperation08)
                     ),
                     beneficiary,
                     entryPoint

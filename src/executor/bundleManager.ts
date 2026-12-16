@@ -124,10 +124,12 @@ export class BundleManager {
                 const userOpReceipt = userOpReceipts[userOpInfo.userOpHash]
 
                 // Cache the receipt
-                await this.receiptCache.set(
-                    userOpInfo.userOpHash,
-                    userOpReceipt
-                )
+                if (userOpReceipt) {
+                    await this.receiptCache.set(
+                        userOpInfo.userOpHash,
+                        userOpReceipt
+                    )
+                }
 
                 await this.processIncludedUserOp(
                     userOpInfo,
@@ -275,9 +277,13 @@ export class BundleManager {
         this.pendingBundles.delete(submittedBundle.uid)
     }
 
+    // No userOpReceipt when the bundle's receipt has no UserOperationEvent
+    // under this userOp's hash (logged by bundleStatusFromReceipts). The
+    // bundle landed, so the userOp ran: it still closes as included, without
+    // the receipt-bound event and with no account deployment credited.
     private async processIncludedUserOp(
         userOpInfo: UserOpInfo,
-        userOpReceipt: UserOperationReceipt,
+        userOpReceipt: UserOperationReceipt | undefined,
         transactionHash: Hash,
         blockNumber: bigint,
         entryPoint: Address,
@@ -309,14 +315,15 @@ export class BundleManager {
         // Log metric
         this.metrics.userOperationsOnChain.labels({ status: "included" }).inc()
 
-        // Emit appropriate event
-        if (userOpReceipt.success) {
+        // Emit appropriate event; without a receipt we cannot tell success
+        // from revert, so emit none
+        if (userOpReceipt?.success) {
             this.eventManager.emitIncludedOnChain(
                 userOpHash,
                 transactionHash,
                 blockNumber
             )
-        } else {
+        } else if (userOpReceipt) {
             this.eventManager.emitExecutionRevertedOnChain(
                 userOpHash,
                 transactionHash,
@@ -334,10 +341,9 @@ export class BundleManager {
         )
 
         // Update reputation
-        const accountDeployed = this.checkAccountDeployment(
-            userOpReceipt,
-            userOp.sender
-        )
+        const accountDeployed =
+            !!userOpReceipt &&
+            this.checkAccountDeployment(userOpReceipt, userOp.sender)
         this.reputationManager.updateUserOpIncludedStatus(
             userOp,
             entryPoint,

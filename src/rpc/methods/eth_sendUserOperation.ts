@@ -20,7 +20,11 @@ import {
 import { type Hex, size } from "viem"
 import { getBundleCaps } from "../../executor/bundleCaps"
 import { calculateAA95GasFloor } from "../../executor/utils"
-import { getNonceKeyAndSequence, getUserOpHash } from "../../utils/userop"
+import {
+    dropNullPaymasterSignature,
+    getNonceKeyAndSequence,
+    getUserOpHash
+} from "../../utils/userop"
 import { createMethodHandler } from "../createMethodHandler"
 import type { RpcHandler } from "../rpcHandler"
 
@@ -90,7 +94,7 @@ const getUserOpValidationResult = async (
 
 export async function addToMempoolIfValid({
     rpcHandler,
-    userOp,
+    userOp: receivedUserOp,
     entryPoint,
     apiVersion,
     boost = false,
@@ -105,11 +109,26 @@ export async function addToMempoolIfValid({
 }): Promise<{ userOpHash: Hex; result: "added" | "queued" }> {
     rpcHandler.ensureEntryPointIsSupported(entryPoint)
 
+    // Shared by eth_sendUserOperation and boost_sendUserOperation
+    const userOp = dropNullPaymasterSignature({
+        userOp: receivedUserOp,
+        entryPoint
+    })
+
+    // Validate userOp fields (sync - fail fast before expensive async checks)
+    const [fieldsValid, fieldsError] = rpcHandler.validateUserOpFields({
+        userOp,
+        entryPoint
+    })
+    if (!fieldsValid) {
+        throw new RpcError(fieldsError, ValidationErrors.InvalidFields)
+    }
+
     const logCtx = { sender: userOp.sender, apiVersion, boost }
 
     // Compute the hash first so cap-check rejections can be properly attributed.
-    // getUserOpHash is sync for v06/v07 and a cheap contract-read for v08, so
-    // this adds negligible latency before the expensive parallel block below.
+    // getUserOpHash is local and synchronous for every version, so this adds
+    // negligible latency before the expensive parallel block below.
     const userOpHash = await timed(
         rpcHandler.logger,
         "getUserOpHash",
@@ -118,8 +137,7 @@ export async function addToMempoolIfValid({
             getUserOpHash({
                 userOp,
                 entryPointAddress: entryPoint,
-                chainId: rpcHandler.config.chainId,
-                publicClient: rpcHandler.config.publicClient
+                chainId: rpcHandler.config.chainId
             })
     )
 
@@ -199,7 +217,7 @@ export async function addToMempoolIfValid({
         timed(rpcHandler.logger, "validateEip7702Auth", logCtx, () =>
             rpcHandler.validateEip7702Auth({
                 userOp,
-                validateSender: true
+                validateSignature: true
             })
         )
     ])

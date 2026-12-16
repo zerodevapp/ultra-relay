@@ -6,6 +6,7 @@ import {
     type UserOperation,
     type UserOperation06,
     type UserOperation07,
+    type UserOperation09,
     getUserOperationByHashSchema
 } from "@alto/types"
 import {
@@ -17,7 +18,11 @@ import {
     slice,
     toFunctionSelector
 } from "viem"
-import { toUnpackedUserOp } from "../../utils/userop"
+import {
+    isVersion09,
+    splitPaymasterSignature09,
+    toUnpackedUserOp
+} from "../../utils/userop"
 import { createMethodHandler } from "../createMethodHandler"
 
 const userOpEventAbiItem = getAbiItem({
@@ -86,7 +91,7 @@ export const ethGetUserOperationByHashHandler = createMethodHandler({
             return null
         }
 
-        let op: UserOperation06 | UserOperation07
+        let op: UserOperation06 | UserOperation07 | UserOperation09
         try {
             const decoded = decodeFunctionData({
                 abi: [...EntryPointV06Abi, ...EntryPointV07Abi],
@@ -116,6 +121,15 @@ export const ethGetUserOperationByHashHandler = createMethodHandler({
 
             if (slice(tx.input, 0, 4) === handleOpsV07Selector) {
                 op = toUnpackedUserOp(foundOp as PackedUserOperation)
+
+                // diverges from upstream: upstream returns the suffix merged
+                // into paymasterData, see ADR 0008
+                if (isVersion09(op, tx.to)) {
+                    op = {
+                        ...op,
+                        ...splitPaymasterSignature09(op.paymasterData)
+                    }
+                }
             } else {
                 op = foundOp as UserOperation06
             }

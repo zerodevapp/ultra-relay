@@ -14,16 +14,17 @@ import { deepHexlify, getUserOpHash, toPackedUserOp } from "@alto/utils/userop"
 import {
     http,
     type Address,
+    BaseError,
     type ContractFunctionArgs,
     type Hex,
+    RpcRequestError,
     concat,
-    createTestClient,
+    createClient,
     maxUint128,
     maxUint192,
     maxUint256,
     toHex
 } from "viem"
-import { foundry } from "viem/chains"
 import { expect, inject, test, vi } from "vitest"
 import {
     getEntryPointAbi,
@@ -40,17 +41,18 @@ vi.hoisted(() => {
     process.env.BETTER_STACK_TOKEN = ""
 })
 
-// Records what today's hashing, packing and preVerificationGas encoding return
-// for synthetic user operations, so the switch to upstream Alto's viem-based
-// versions (upstream #604, #655, #741) shows every output it changes. Record
-// with RECORD_USEROP_HASHING_FIXTURE=1, then run biome format on the fixture.
+// Records the EntryPoint's hash and what today's packing and preVerificationGas
+// encoding return for synthetic user operations, so the switch to upstream
+// Alto's viem-based versions (upstream #604, #655, #741) shows every output it
+// changes. Record with RECORD_USEROP_HASHING_FIXTURE=1, then run biome format
+// on the fixture.
 
 type EntryPointVersion = "0.6" | "0.7" | "0.8"
 
 type ExpectedChange = {
     upstream: string
     outputs: ("userOpHash" | "packedUserOp" | "pvgEncoding")[]
-    kind: "accepted" | "regression" // regression = PR 2 must resolve it
+    kind: "accepted" | "regression" | "rejected" // regression = PR 2 must resolve it
     reason: string
 }
 
@@ -92,14 +94,9 @@ const repoRoot = fileURLToPath(new URL("../../..", import.meta.url))
 
 const anvilRpc = inject("anvilRpc")
 const publicClient = getPublicClient(anvilRpc)
-const testClient = createTestClient({
-    transport: http(anvilRpc),
-    chain: foundry,
-    mode: "anvil"
-})
 
-// Anvil's chain id. Today's 0.8 hash and the EntryPoint contract both hash
-// with the node's chain id, so every synthetic entry uses it.
+// Anvil's chain id. The EntryPoint contract hashes with the node's chain id,
+// so every synthetic entry uses it.
 const chainId = 31337
 
 const sender: Address = "0x1111111111111111111111111111111111111111"
@@ -186,11 +183,11 @@ const shortFactoryPacking: ExpectedChange = {
     reason: "upstream keeps the 2-byte 0x7702 factory when there is no factory data; we pad to 20 bytes. The EntryPoint reads both as the 7702 marker, so the hash must not change."
 }
 
-const delegatedHashRegression: ExpectedChange = {
+const delegatedHashRejected: ExpectedChange = {
     upstream: "#604",
     outputs: ["userOpHash"],
-    kind: "regression",
-    reason: "viem hashes the bare 20-byte marker when no authorization is passed; the EntryPoint hashes the sender's actual delegate. Likely PR 2 regression for already-delegated 7702 accounts; resolve before merging PR 2, do not re-record."
+    kind: "rejected",
+    reason: "rejected at ingress by upstream #712 (validateUserOpFields) before it is hashed; the recorded hash is the EntryPoint's and stays"
 }
 
 const samples: Sample[] = [
@@ -310,35 +307,9 @@ const samples: Sample[] = [
                 "0.8"
             ).toLowerCase() as Hex
         ]),
-        expectedChanges: [shortFactoryPacking, delegatedHashRegression]
+        expectedChanges: [shortFactoryPacking, delegatedHashRejected]
     }
 ]
-
-// Installs `code` on the sender for the duration of `run`, then restores the
-// previous code, so no later e2e test meets a delegated sender.
-async function withSenderCode<T>({
-    sender,
-    code,
-    run
-}: {
-    sender: Address
-    code: Hex | null
-    run: () => Promise<T>
-}): Promise<T> {
-    if (!code) {
-        return run()
-    }
-    const previousCode = await publicClient.getCode({ address: sender })
-    try {
-        await testClient.setCode({ address: sender, bytecode: code })
-        return await run()
-    } finally {
-        await testClient.setCode({
-            address: sender,
-            bytecode: previousCode ?? "0x"
-        })
-    }
-}
 
 function git(args: string[]): string {
     return execFileSync("git", args, { cwd: repoRoot, encoding: "utf8" }).trim()
@@ -346,28 +317,16 @@ function git(args: string[]): string {
 
 async function recordEntry(sample: Sample): Promise<FixtureEntry> {
     const { userOp, entryPointVersion } = sample
-    const entryPoint = getEntryPointAddress(entryPointVersion)
-    const userOpHash = await withSenderCode({
-        sender: userOp.sender,
-        code: sample.senderCode ?? null,
-        run: async () =>
-            await getUserOpHash({
-                userOp,
-                entryPointAddress: entryPoint,
-                chainId,
-                publicClient
-            })
-    })
-
-    return {
+    const entry: FixtureEntry = {
         id: sample.id,
         entryPointVersion,
-        entryPoint,
+        entryPoint: getEntryPointAddress(entryPointVersion),
         chainId,
         userOp: deepHexlify(userOp),
         senderCode: sample.senderCode ?? null,
         expected: {
-            userOpHash,
+            // Set below, once the entry can describe the contract call.
+            userOpHash: "0x",
             packedUserOp:
                 entryPointVersion === "0.6"
                     ? null
@@ -376,6 +335,11 @@ async function recordEntry(sample: Sample): Promise<FixtureEntry> {
         },
         expectedChanges: sample.expectedChanges ?? []
     }
+    // Always the EntryPoint's hash, never our own getUserOpHash: the fixture
+    // is the reference the local hash is checked against, so a local
+    // regression must never be recorded into it.
+    entry.expected.userOpHash = await getEntryPointUserOpHash(entry)
+    return entry
 }
 
 // The code the EntryPoint contract must see on the sender: the recorded
@@ -426,6 +390,40 @@ function getContractArgs(
     ]
 }
 
+// The hash the EntryPoint contract computes for the entry on Anvil.
+function getEntryPointUserOpHash(entry: FixtureEntry): Promise<Hex> {
+    const senderCode = getContractSenderCode(entry)
+    return publicClient.readContract({
+        address: entry.entryPoint,
+        abi: getEntryPointAbi(entry.entryPointVersion),
+        functionName: "getUserOpHash",
+        args: getContractArgs(entry),
+        stateOverride: senderCode
+            ? [
+                  {
+                      address: entry.userOp.sender as Address,
+                      code: senderCode
+                  }
+              ]
+            : undefined
+    })
+}
+
+// True when the entry flags its expected change to `output` as one of `kinds`.
+const hasChangeOn = ({
+    entry,
+    output,
+    kinds
+}: {
+    entry: FixtureEntry
+    output: ExpectedChange["outputs"][number]
+    kinds: ExpectedChange["kind"][]
+}) =>
+    entry.expectedChanges.some(
+        (change) =>
+            kinds.includes(change.kind) && change.outputs.includes(output)
+    )
+
 if (recording) {
     test("record the userOp hashing fixture", async () => {
         const entries: FixtureEntry[] = []
@@ -459,56 +457,72 @@ if (recording) {
     test.each(toCases(fixture.entries))(
         "fixture hashes match the EntryPoint contract (%s)",
         async (_id, entry) => {
-            const senderCode = getContractSenderCode(entry)
-            const userOpHash = await publicClient.readContract({
-                address: entry.entryPoint,
-                abi: getEntryPointAbi(entry.entryPointVersion),
-                functionName: "getUserOpHash",
-                args: getContractArgs(entry),
-                stateOverride: senderCode
-                    ? [
-                          {
-                              address: entry.userOp.sender as Address,
-                              code: senderCode
-                          }
-                      ]
-                    : undefined
-            })
-
-            expect(userOpHash).toBe(entry.expected.userOpHash)
+            expect(await getEntryPointUserOpHash(entry)).toBe(
+                entry.expected.userOpHash
+            )
         }
     )
 
+    // Entries whose #604 change on userOpHash is flagged "rejected"
+    // (v08-7702-short-no-auth-delegated) are never hashed: upstream #712
+    // (ZER-1451) rejects them at ingress, checked below.
     test.each(
         toCases(
-            fixture.entries.filter((entry) => entry.entryPointVersion === "0.8")
+            fixture.entries.filter(
+                (entry) =>
+                    entry.entryPointVersion === "0.8" &&
+                    !hasChangeOn({
+                        entry,
+                        output: "userOpHash",
+                        kinds: ["regression", "rejected"]
+                    })
+            )
+        )
+    )("today's 0.8 getUserOpHash matches the fixture (%s)", (_id, entry) => {
+        const userOpHash = getUserOpHash({
+            userOp: userOperationSchema.parse(entry.userOp),
+            entryPointAddress: entry.entryPoint,
+            chainId: entry.chainId
+        })
+
+        expect(userOpHash).toBe(entry.expected.userOpHash)
+    })
+
+    const altoClient = createClient({ transport: http(inject("altoRpc")) })
+
+    test.each(
+        toCases(
+            fixture.entries.filter((entry) =>
+                hasChangeOn({
+                    entry,
+                    output: "userOpHash",
+                    kinds: ["rejected"]
+                })
+            )
         )
     )(
-        "today's 0.8 getUserOpHash matches the fixture (%s)",
+        "eth_sendUserOperation rejects the fixture before hashing it (%s)",
         async (_id, entry) => {
-            const userOp = userOperationSchema.parse(entry.userOp)
-            const codeBefore = await publicClient.getCode({
-                address: userOp.sender
-            })
+            try {
+                await altoClient.request({
+                    method: "eth_sendUserOperation",
+                    params: [entry.userOp, entry.entryPoint]
+                })
+                expect.fail("Must throw")
+            } catch (err) {
+                expect(err).toBeInstanceOf(BaseError)
+                const error = err as BaseError
 
-            const userOpHash = await withSenderCode({
-                sender: userOp.sender,
-                code: entry.senderCode,
-                run: async () =>
-                    await getUserOpHash({
-                        userOp,
-                        entryPointAddress: entry.entryPoint,
-                        chainId: entry.chainId,
-                        publicClient
-                    })
-            })
+                expect(error.details).toBe(
+                    "Invalid EIP-7702 userOperation: factory is 0x7702 but eip7702Auth is not provided."
+                )
 
-            expect(userOpHash).toBe(entry.expected.userOpHash)
-            // The sender's code is restored, so no later e2e test meets a
-            // delegated sender.
-            expect(await publicClient.getCode({ address: userOp.sender })).toBe(
-                codeBefore
-            )
+                const rpcError = error.walk(
+                    (e) => e instanceof RpcRequestError
+                ) as RpcRequestError
+                expect(rpcError).toBeInstanceOf(RpcRequestError)
+                expect(rpcError.code).toBe(-32602) // ValidationErrors.InvalidFields
+            }
         }
     )
 }

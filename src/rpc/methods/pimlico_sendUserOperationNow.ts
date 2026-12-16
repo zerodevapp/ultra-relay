@@ -1,5 +1,4 @@
 import {
-    type EntryPointVersion,
     RpcError,
     type UserOpInfo,
     type UserOperationBundle,
@@ -7,9 +6,9 @@ import {
     pimlicoSendUserOperationNowSchema
 } from "@alto/types"
 import {
+    dropNullPaymasterSignature,
     getUserOpHash,
-    isVersion07,
-    isVersion08,
+    getViemEntryPointVersion,
     parseUserOpReceipt
 } from "@alto/utils"
 import { createMethodHandler } from "../createMethodHandler"
@@ -25,14 +24,26 @@ export const pimlicoSendUserOperationNowHandler = createMethodHandler({
             )
         }
 
-        const [userOp, entryPoint] = params
+        const [receivedUserOp, entryPoint] = params
         rpcHandler.ensureEntryPointIsSupported(entryPoint)
+        const userOp = dropNullPaymasterSignature({
+            userOp: receivedUserOp,
+            entryPoint
+        })
 
-        const opHash = await getUserOpHash({
+        // Validate userOp fields (sync - fail fast before expensive async checks)
+        const [fieldsValid, fieldsError] = rpcHandler.validateUserOpFields({
+            userOp,
+            entryPoint
+        })
+        if (!fieldsValid) {
+            throw new RpcError(fieldsError, ValidationErrors.InvalidFields)
+        }
+
+        const userOpHash = getUserOpHash({
             userOp,
             entryPointAddress: entryPoint,
-            chainId: rpcHandler.config.chainId,
-            publicClient: rpcHandler.config.publicClient
+            chainId: rpcHandler.config.chainId
         })
 
         const [preMempoolValid, preMempoolError] =
@@ -45,25 +56,13 @@ export const pimlicoSendUserOperationNowHandler = createMethodHandler({
         // Prepare bundle
         const userOpInfo: UserOpInfo = {
             userOp,
-            userOpHash: await getUserOpHash({
-                userOp,
-                entryPointAddress: entryPoint,
-                chainId: rpcHandler.config.chainId,
-                publicClient: rpcHandler.config.publicClient
-            }),
+            userOpHash,
             addedToMempool: Date.now(),
             submissionAttempts: 0
         }
 
-        // Derive version
-        let version: EntryPointVersion
-        if (isVersion08(userOp, entryPoint)) {
-            version = "0.8"
-        } else if (isVersion07(userOp)) {
-            version = "0.7"
-        } else {
-            version = "0.6"
-        }
+        // Derive version.
+        const version = getViemEntryPointVersion(userOp, entryPoint)
 
         const bundle: UserOperationBundle = {
             entryPoint,
@@ -89,6 +88,6 @@ export const pimlicoSendUserOperationNowHandler = createMethodHandler({
                 pollingInterval: 100
             })
 
-        return parseUserOpReceipt(opHash, receipt)
+        return parseUserOpReceipt(userOpHash, receipt)
     }
 })

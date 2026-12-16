@@ -4,9 +4,9 @@
 //
 // For every transaction in src/utils/__fixtures__/productionUserOpTxs.json it
 // decodes handleOps, recomputes each user operation's hash with today's
-// getUserOpHash (0.8 calls the EntryPoint over that chain's RPC), and compares
-// it with the receipt's UserOperationEvent for the same (sender, nonce). It
-// needs network access, so it is not part of CI or the unit tests.
+// getUserOpHash, and compares it with the receipt's UserOperationEvent for the
+// same (sender, nonce). It needs network access, so it is not part of CI or
+// the unit tests.
 //
 // Run from the repo root:
 //   BETTER_STACK_TOKEN= pnpm exec tsx --tsconfig src/tsconfig.json src/scripts/crossCheckUserOpHashes.mts
@@ -23,18 +23,17 @@
 //   57073  https://rpc-gel.inkonchain.com
 //
 // It prints one line per user operation, a summary per EntryPoint version and
-// last `CROSS_CHECK_DONE matched=<m> explained=<e> total=<t>`. It exits 0 only
-// when every user operation is MATCH or a proven STATE_CHANGED, no transaction
-// is unsupported or failed to load, and each version has at least 10 MATCH.
+// last `CROSS_CHECK_DONE matched=<m> total=<t>`. It exits 0 only when every
+// user operation is MATCH, no transaction is unsupported or failed to load,
+// and each version has at least 10 MATCH.
 //
-// Warning for the hashing rewrite (PR 2, upstream Alto #604): STATE_CHANGED is
-// a valid explanation only while 0.8 hashing reads chain state, as today's
-// getUserOpHashV08 does with an eth_call. Once 0.8 hashing is local (viem), a
-// mismatch on a 0x7702 user operation without an authorization is the
-// expected #604 regression, not a re-delegation, so PR 2 must remove this
-// explanation or count STATE_CHANGED as a failure. The current production
-// sample has no 0x7702 user operation, so the synthetic fixture entry
-// v08-7702-short-no-auth-delegated is the only guard for that regression.
+// The hashing rewrite (PR 2, upstream Alto #604) is done: 0.8 hashing is local
+// (viem) and reads no chain state, so a re-delegation can no longer explain a
+// mismatch and the STATE_CHANGED outcome is gone; every mismatch is a failure.
+// A mismatch on a 0x7702 user operation without an authorization is the
+// expected #604 regression. The current production sample has no 0x7702 user
+// operation, so the synthetic fixture entry v08-7702-short-no-auth-delegated
+// is the only guard for that regression.
 
 import { readFileSync } from "node:fs"
 import {
@@ -47,28 +46,20 @@ import {
     createPublicClient,
     decodeFunctionData,
     isAddressEqual,
-    pad,
     parseEventLogs,
     size,
-    slice,
     toHex
 } from "viem"
 import { recoverAuthorizationAddress } from "viem/utils"
-import type { PackedUserOperation, UserOperation } from "../types"
+import type { UserOperation } from "../types"
 import { EntryPointV06Abi, EntryPointV07Abi } from "../types/contracts"
 import { getUserOpHash, toUnpackedUserOp } from "../utils/userop"
 
 type Version = "0.6" | "0.7" | "0.8"
-type Outcome = "MATCH" | "MISMATCH" | "ERROR" | "STATE_CHANGED" | "UNVERIFIED"
+type Outcome = "MATCH" | "MISMATCH" | "ERROR"
 
 const versions: Version[] = ["0.6", "0.7", "0.8"]
-const outcomes: Outcome[] = [
-    "MATCH",
-    "MISMATCH",
-    "ERROR",
-    "STATE_CHANGED",
-    "UNVERIFIED"
-]
+const outcomes: Outcome[] = ["MATCH", "MISMATCH", "ERROR"]
 const minMatchesPerVersion = 10
 
 const entryPoints: Record<Version, Address> = {
@@ -179,24 +170,7 @@ async function loadTransaction({
             authorization
         }))
     )
-    return { publicClient, tx, receipt, authorizations }
-}
-
-// unPackInitCode throws on the 2-byte 0x7702 initCode some bundlers pack, so
-// only that exact value is unpacked here; production helpers stay unchanged.
-function unpackUserOp(packedUserOp: PackedUserOperation): UserOperation {
-    const { initCode } = packedUserOp
-    if (initCode === "0x7702") {
-        return {
-            ...toUnpackedUserOp({ ...packedUserOp, initCode: "0x" }),
-            factory: "0x7702",
-            factoryData: null
-        }
-    }
-    if (initCode !== "0x" && size(initCode) < 20) {
-        throw new Error(`unsupported short initCode ${initCode}`)
-    }
-    return toUnpackedUserOp(packedUserOp)
+    return { tx, receipt, authorizations }
 }
 
 // Returns null when the input is not a handleOps call.
@@ -242,93 +216,8 @@ function decodeHandleOps({
         paymasterAndData: packedUserOp.paymasterAndData,
         // gasFees packs maxPriorityFeePerGas and maxFeePerGas.
         boosted: BigInt(packedUserOp.gasFees) === 0n,
-        toUserOp: () => unpackUserOp(packedUserOp)
+        toUserOp: () => toUnpackedUserOp(packedUserOp)
     }))
-}
-
-// A 0.8 hash of a user operation with a 0x7702 initCode reads the sender's
-// delegate at the latest block. If the sender re-delegated since the
-// transaction, recompute with the delegate it had then; only an exact match
-// with the emitted hash counts as explained.
-// Valid only while 0.8 hashing reads chain state: after the local-hashing
-// rewrite (PR 2, upstream #604) remove this or count STATE_CHANGED as a
-// failure (see the header).
-// Returns a new outcome, a note to append to the original outcome, or null.
-async function explainRedelegation({
-    publicClient,
-    userOp,
-    chainId,
-    blockNumber,
-    emittedHash
-}: {
-    publicClient: PublicClient
-    userOp: UserOperation
-    chainId: number
-    blockNumber: bigint
-    emittedHash: Hex
-}): Promise<{ outcome: Outcome; detail: string } | { note: string } | null> {
-    let historicalCode: Hex
-    try {
-        historicalCode =
-            (await publicClient.getCode({
-                address: userOp.sender,
-                blockNumber
-            })) ?? "0x"
-    } catch (error) {
-        return {
-            outcome: "UNVERIFIED",
-            detail: `historical getCode failed: ${errorMessage(error)}`
-        }
-    }
-
-    let currentCode: Hex
-    try {
-        currentCode =
-            (await publicClient.getCode({ address: userOp.sender })) ?? "0x"
-    } catch (error) {
-        return {
-            note: `re-delegation not checked, current getCode failed: ${errorMessage(error)}`
-        }
-    }
-
-    if (
-        historicalCode === currentCode ||
-        size(historicalCode) !== 23 ||
-        !historicalCode.startsWith("0xef0100")
-    ) {
-        return null
-    }
-
-    // Today's 0.8 path overrides the sender's code with 0xef0100 || address,
-    // so only the address matters; the signature fields are dummies.
-    const dummy = pad("0x", { size: 32 })
-    try {
-        const userOpHash = await getUserOpHash({
-            userOp: {
-                ...userOp,
-                eip7702Auth: {
-                    address: slice(historicalCode, 3),
-                    chainId,
-                    nonce: 0,
-                    r: dummy,
-                    s: dummy,
-                    yParity: 0
-                }
-            },
-            entryPointAddress: entryPoints["0.8"],
-            chainId,
-            publicClient
-        })
-        if (userOpHash === emittedHash) {
-            return {
-                outcome: "STATE_CHANGED",
-                detail: `historical=${historicalCode} current=${currentCode}`
-            }
-        }
-    } catch {
-        // Keep the original MISMATCH or ERROR.
-    }
-    return null
 }
 
 const txs: { chainId: number; txHash: Hex }[] = JSON.parse(
@@ -371,7 +260,7 @@ for (const { chainId, txHash } of txs) {
         print(`TX_ERROR chain=${chainId} tx=${txHash} ${errorMessage(error)}`)
         continue
     }
-    const { publicClient, tx, receipt, authorizations } = loaded
+    const { tx, receipt, authorizations } = loaded
 
     const to = tx.to
     const version = versions.find(
@@ -425,13 +314,12 @@ for (const { chainId, txHash } of txs) {
 
         let outcome: Outcome
         let detail: string
-        let userOp: UserOperation | undefined
         try {
             if (!event) {
                 throw new Error("no UserOperationEvent for (sender, nonce)")
             }
             const unpackedUserOp = decoded.toUserOp()
-            userOp = authorization
+            const userOp: UserOperation = authorization
                 ? {
                       ...unpackedUserOp,
                       eip7702Auth: {
@@ -445,11 +333,10 @@ for (const { chainId, txHash } of txs) {
                       }
                   }
                 : unpackedUserOp
-            const userOpHash = await getUserOpHash({
+            const userOpHash = getUserOpHash({
                 userOp,
                 entryPointAddress,
-                chainId,
-                publicClient
+                chainId
             })
             if (userOpHash === event.args.userOpHash) {
                 outcome = "MATCH"
@@ -461,29 +348,6 @@ for (const { chainId, txHash } of txs) {
         } catch (error) {
             outcome = "ERROR"
             detail = errorMessage(error)
-        }
-
-        if (
-            outcome !== "MATCH" &&
-            version === "0.8" &&
-            hasEip7702InitCode &&
-            !authorization &&
-            event &&
-            userOp
-        ) {
-            const explanation = await explainRedelegation({
-                publicClient,
-                userOp,
-                chainId,
-                blockNumber: receipt.blockNumber,
-                emittedHash: event.args.userOpHash
-            })
-            if (explanation && "note" in explanation) {
-                detail = `${detail} (${explanation.note})`
-            } else if (explanation) {
-                detail = `${explanation.detail} (was ${outcome}: ${detail})`
-                outcome = explanation.outcome
-            }
         }
 
         const flags = [
@@ -504,7 +368,6 @@ for (const { chainId, txHash } of txs) {
 }
 
 let matched = 0
-let explained = 0
 let total = 0
 let enoughMatches = true
 print("")
@@ -515,7 +378,6 @@ for (const version of versions) {
         0
     )
     matched += versionCounts.MATCH
-    explained += versionCounts.STATE_CHANGED
     total += versionTotal
     if (versionCounts.MATCH < minMatchesPerVersion) {
         enoughMatches = false
@@ -529,12 +391,12 @@ print(
 )
 
 const passed =
-    matched + explained === total &&
+    matched === total &&
     unsupportedTxs === 0 &&
     failedTxs === 0 &&
     enoughMatches
 // Exit only after the final line is flushed, so a pipe never loses it.
 process.stdout.write(
-    `CROSS_CHECK_DONE matched=${matched} explained=${explained} total=${total}\n`,
+    `CROSS_CHECK_DONE matched=${matched} total=${total}\n`,
     () => process.exit(passed ? 0 : 1)
 )

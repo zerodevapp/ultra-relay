@@ -22,7 +22,8 @@ import {
     type Block,
     type Hex,
     type WatchBlocksReturnType,
-    formatTransactionReceipt
+    formatTransactionReceipt,
+    toHex
 } from "viem"
 import type { AltoConfig } from "../createConfig"
 import type { BundleManager } from "./bundleManager"
@@ -292,8 +293,20 @@ export class ExecutorManager {
             } else {
                 // Default behavior - watch blocks
                 this.unWatch = this.config.publicClient.watchBlocks({
+                    // diverges from upstream #604: upstream awaits handleBlock
+                    // uncaught, and watchBlocks does not await onBlock, so a
+                    // throw (such as a receipt our userOpHash cannot match)
+                    // became an unhandled rejection that shut the relay down,
+                    // see ADR 0008
                     onBlock: async (block) => {
-                        await this.handleBlock(block)
+                        try {
+                            await this.handleBlock(block)
+                        } catch (err) {
+                            this.logger.error(
+                                { err, blockNumber: toHex(block.number) },
+                                "error while handling block"
+                            )
+                        }
                     },
                     onError: (error) => {
                         this.logger.error(
@@ -740,9 +753,11 @@ export class ExecutorManager {
         if (!rpcReceipt) {
             return false
         }
-        const bundleStatus = bundleStatusFromReceipts(submittedBundle.bundle, [
-            rpcReceipt
-        ])
+        const bundleStatus = bundleStatusFromReceipts(
+            submittedBundle.bundle,
+            [rpcReceipt],
+            this.logger
+        )
         if (bundleStatus.status === "not_found") {
             return false
         }

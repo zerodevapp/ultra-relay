@@ -3,6 +3,8 @@ import {
     type UserOperation,
     type UserOperation06,
     type UserOperation07,
+    type UserOperation08,
+    type UserOperation09,
     type UserOperationReceipt,
     logSchema,
     receiptSchema
@@ -10,64 +12,134 @@ import {
 import {
     type Address,
     type Hex,
-    type PublicClient,
     type TransactionReceipt,
-    concat,
     decodeEventLog,
-    encodeAbiParameters,
     getAbiItem,
     getAddress,
-    keccak256,
-    pad,
+    hexToNumber,
     size,
     slice,
     toHex,
     zeroAddress
 } from "viem"
-import { entryPoint07Abi } from "viem/account-abstraction"
+import {
+    type EntryPointVersion,
+    entryPoint07Abi,
+    getUserOperationHash,
+    toPackedUserOperation
+} from "viem/account-abstraction"
 import { z } from "zod"
-import { getAuthorizationStateOverrides } from "./helpers"
+import type { AltoConfig } from "../createConfig"
+import { getEip7702AuthAddress } from "./eip7702"
 
-// Type predicate check if the UserOperation is V06.
+// Type predicate check if the UserOperation is v0.6
 export function isVersion06(
     operation: UserOperation
 ): operation is UserOperation06 {
     return "initCode" in operation && "paymasterAndData" in operation
 }
 
-// Type predicate to check if the UserOperation is V07.
+// Type predicate to check if the UserOperation is v0.7
 export function isVersion07(
     operation: UserOperation
 ): operation is UserOperation07 {
     return "factory" in operation && "paymaster" in operation
 }
 
-// Type predicate to check if the UserOperation is V07.
+// Type predicate to check if the UserOperation is v0.8
 export function isVersion08(
     operation: UserOperation,
     entryPointAddress: Address
 ): operation is UserOperation07 {
-    return entryPointAddress.startsWith("0x4337")
+    return entryPointAddress.startsWith("0x433708")
 }
 
-export function getInitCode(unpackedUserOp: UserOperation07) {
-    return unpackedUserOp.factory
-        ? concat([
-              unpackedUserOp.factory === "0x7702"
-                  ? pad(unpackedUserOp.factory, {
-                        dir: "right",
-                        size: 20
-                    })
-                  : unpackedUserOp.factory,
-              unpackedUserOp.factoryData || ("0x" as Hex)
-          ])
-        : "0x"
+// The request schemas are ordered 06/07/08/09 and strict, so a 0.7/0.8 userOp
+// that carries a null paymasterSignature key parses as the 0.9 shape. Stored
+// with that key, it fails the strict 0.7/0.8 schema of an older pod popping it
+// from the shared Redis store during a rolling deploy and is lost. Null is not
+// packed or hashed, so dropping the key changes nothing else. Returns a copy
+// because the RPC params are frozen; a userOp that needs no change is returned
+// as is.
+export function dropNullPaymasterSignature({
+    userOp,
+    entryPoint
+}: {
+    userOp: UserOperation
+    entryPoint: Address
+}): UserOperation {
+    if (
+        !("paymasterSignature" in userOp) ||
+        userOp.paymasterSignature != null ||
+        isVersion09(userOp, entryPoint)
+    ) {
+        return userOp
+    }
+    const { paymasterSignature: _dropped, ...rest } = userOp as UserOperation09
+    return rest as UserOperation
 }
 
-export function unPackInitCode(initCode: Hex) {
+// Type predicate to check if the UserOperation is v0.9
+export function isVersion09(
+    operation: UserOperation,
+    entryPointAddress: Address
+): operation is UserOperation07 {
+    return entryPointAddress.startsWith("0x433709")
+}
+
+// Validates that EntryPoint 0.9 userOps don't include PAYMASTER_SIG_MAGIC (should be included in userOp.paymasterSignature rather than userOp.paymasterData)
+export function validatePaymasterSignature({
+    userOp,
+    entryPoint
+}: {
+    userOp: UserOperation
+    entryPoint: Address
+}): string | null {
+    if (!isVersion09(userOp, entryPoint)) {
+        return null
+    }
+
+    const paymasterData = userOp.paymasterData
+    if (!paymasterData || paymasterData === "0x") {
+        return null
+    }
+
+    // Magic bytes indicating packedUserOp's paymasterData should follow
+    // See: https://docs.erc4337.io/paymasters/paymaster-signature.html
+    const paymasterSigMagic: Hex = "0x22e325a297439656"
+    const magicBytesSize = size(paymasterSigMagic) // 8 bytes
+    const paymasterDataSize = size(paymasterData)
+
+    if (paymasterDataSize < magicBytesSize) {
+        return null
+    }
+
+    // Get the last 8 bytes and compare with magic
+    // diverges from upstream #663: compares case-insensitively, because the
+    // RPC schema keeps the client's hex case and the EntryPoint reads bytes,
+    // so an upper-case magic is the same placeholder, see ADR 0008
+    const lastBytes = slice(paymasterData, paymasterDataSize - magicBytesSize)
+    if (lastBytes.toLowerCase() === paymasterSigMagic) {
+        return "paymasterData incorrectly contains PAYMASTER_SIG_MAGIC signature placeholder. The actual paymaster signature must be included in userOp.paymasterSignature instead."
+    }
+
+    return null
+}
+
+function unPackInitCode(initCode: Hex) {
     if (initCode === "0x") {
         return {
             factory: null,
+            factoryData: null
+        }
+    }
+
+    // diverges from upstream #741: upstream's unpack throws on the 2-byte
+    // marker #741 emits, so eth_getUserOperationByHash returned null, see
+    // ADR 0008
+    if (initCode === "0x7702") {
+        return {
+            factory: "0x7702" as const,
             factoryData: null
         }
     }
@@ -78,54 +150,21 @@ export function unPackInitCode(initCode: Hex) {
     }
 }
 
-export function getAccountGasLimits(unpackedUserOp: UserOperation07) {
-    return concat([
-        pad(toHex(unpackedUserOp.verificationGasLimit), {
-            size: 16
-        }),
-        pad(toHex(unpackedUserOp.callGasLimit), { size: 16 })
-    ])
-}
-
-export function unpackAccountGasLimits(accountGasLimits: Hex) {
+function unpackAccountGasLimits(accountGasLimits: Hex) {
     return {
         verificationGasLimit: BigInt(slice(accountGasLimits, 0, 16)),
         callGasLimit: BigInt(slice(accountGasLimits, 16))
     }
 }
 
-export function getGasLimits(unpackedUserOp: UserOperation07) {
-    return concat([
-        pad(toHex(unpackedUserOp.maxPriorityFeePerGas), {
-            size: 16
-        }),
-        pad(toHex(unpackedUserOp.maxFeePerGas), { size: 16 })
-    ])
-}
-
-export function unpackGasLimits(gasLimits: Hex) {
+function unpackGasLimits(gasLimits: Hex) {
     return {
         maxPriorityFeePerGas: BigInt(slice(gasLimits, 0, 16)),
         maxFeePerGas: BigInt(slice(gasLimits, 16))
     }
 }
 
-export function getPaymasterAndData(unpackedUserOp: UserOperation07) {
-    return unpackedUserOp.paymaster
-        ? concat([
-              unpackedUserOp.paymaster,
-              pad(toHex(unpackedUserOp.paymasterVerificationGasLimit || 0n), {
-                  size: 16
-              }),
-              pad(toHex(unpackedUserOp.paymasterPostOpGasLimit || 0n), {
-                  size: 16
-              }),
-              unpackedUserOp.paymasterData || ("0x" as Hex)
-          ])
-        : "0x"
-}
-
-export function unpackPaymasterAndData(paymasterAndData: Hex) {
+function unpackPaymasterAndData(paymasterAndData: Hex) {
     if (paymasterAndData === "0x") {
         return {
             paymaster: null,
@@ -146,20 +185,52 @@ export function unpackPaymasterAndData(paymasterAndData: Hex) {
     }
 }
 
-export function toPackedUserOp(
-    unpackedUserOp: UserOperation07
-): PackedUserOperation {
-    return {
-        sender: unpackedUserOp.sender,
-        nonce: unpackedUserOp.nonce,
-        initCode: getInitCode(unpackedUserOp),
-        callData: unpackedUserOp.callData,
-        accountGasLimits: getAccountGasLimits(unpackedUserOp),
-        preVerificationGas: unpackedUserOp.preVerificationGas,
-        gasFees: getGasLimits(unpackedUserOp),
-        paymasterAndData: getPaymasterAndData(unpackedUserOp),
-        signature: unpackedUserOp.signature
+// Convert Alto's UserOperation07/08/09 (with null) to viem's format (with undefined)
+export function toViemUserOp(
+    userOp: UserOperation07 | UserOperation08 | UserOperation09
+) {
+    // EntryPoint v0.8+ treats initCode as EIP-7702 only when its first
+    // 20 bytes are 0x7702 zero-padded to 20 bytes. Pad the short "0x7702"
+    // form when factoryData is present, otherwise factoryData shifts into
+    // the marker check and simulation fails with "AA10 sender already
+    // constructed". Short-form ops without factoryData already pass the
+    // check via calldata zero-padding, so their packed bytes are left
+    // unchanged.
+    //
+    // https://github.com/eth-infinitism/account-abstraction/blob/develop/contracts/core/EntryPoint.sol#L514-L522
+    const shouldPadEip7702Factory =
+        userOp.factory === "0x7702" &&
+        userOp.factoryData != null &&
+        size(userOp.factoryData) > 0
+
+    const base = {
+        ...userOp,
+        paymaster: userOp.paymaster ?? undefined,
+        paymasterData: userOp.paymasterData ?? undefined,
+        paymasterVerificationGasLimit:
+            userOp.paymasterVerificationGasLimit ?? undefined,
+        paymasterPostOpGasLimit: userOp.paymasterPostOpGasLimit ?? undefined,
+        factory: shouldPadEip7702Factory
+            ? "0x7702000000000000000000000000000000000000"
+            : (userOp.factory ?? undefined),
+        factoryData: userOp.factoryData ?? undefined
     }
+
+    // UserOperation09 has paymasterSignature field
+    if ("paymasterSignature" in userOp) {
+        return {
+            ...base,
+            paymasterSignature: userOp.paymasterSignature ?? undefined
+        }
+    }
+
+    return base
+}
+
+export function toPackedUserOp(
+    unpacked: UserOperation07 | UserOperation08 | UserOperation09
+): PackedUserOperation {
+    return toPackedUserOperation(toViemUserOp(unpacked))
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: it's a generic type
@@ -203,263 +274,77 @@ export function getAddressFromInitCodeOrPaymasterAndData(
     return null
 }
 
-export const getUserOpHashV06 = ({
+export function getUserOpHash({
     userOp,
     entryPointAddress,
     chainId
-}: {
-    userOp: UserOperation06
-    entryPointAddress: Address
-    chainId: number
-}) => {
-    const hash = keccak256(
-        encodeAbiParameters(
-            [
-                {
-                    name: "sender",
-                    type: "address"
-                },
-                {
-                    name: "nonce",
-                    type: "uint256"
-                },
-                {
-                    name: "initCodeHash",
-                    type: "bytes32"
-                },
-                {
-                    name: "callDataHash",
-                    type: "bytes32"
-                },
-                {
-                    name: "callGasLimit",
-                    type: "uint256"
-                },
-                {
-                    name: "verificationGasLimit",
-                    type: "uint256"
-                },
-                {
-                    name: "preVerificationGas",
-                    type: "uint256"
-                },
-                {
-                    name: "maxFeePerGas",
-                    type: "uint256"
-                },
-                {
-                    name: "maxPriorityFeePerGas",
-                    type: "uint256"
-                },
-                {
-                    name: "paymasterAndDataHash",
-                    type: "bytes32"
-                }
-            ],
-            [
-                userOp.sender,
-                userOp.nonce,
-                keccak256(userOp.initCode),
-                keccak256(userOp.callData),
-                userOp.callGasLimit,
-                userOp.verificationGasLimit,
-                userOp.preVerificationGas,
-                userOp.maxFeePerGas,
-                userOp.maxPriorityFeePerGas,
-                keccak256(userOp.paymasterAndData)
-            ]
-        )
-    )
-
-    return keccak256(
-        encodeAbiParameters(
-            [
-                {
-                    name: "userOpHash",
-                    type: "bytes32"
-                },
-                {
-                    name: "entryPointAddress",
-                    type: "address"
-                },
-                {
-                    name: "chainId",
-                    type: "uint256"
-                }
-            ],
-            [hash, entryPointAddress, BigInt(chainId)]
-        )
-    )
-}
-
-export const getUserOpHashV07 = ({
-    userOp,
-    entryPointAddress,
-    chainId
-}: {
-    userOp: PackedUserOperation
-    entryPointAddress: Address
-    chainId: number
-}) => {
-    const hash = keccak256(
-        encodeAbiParameters(
-            [
-                {
-                    name: "sender",
-                    type: "address"
-                },
-                {
-                    name: "nonce",
-                    type: "uint256"
-                },
-                {
-                    name: "initCodeHash",
-                    type: "bytes32"
-                },
-                {
-                    name: "callDataHash",
-                    type: "bytes32"
-                },
-                {
-                    name: "accountGasLimits",
-                    type: "bytes32"
-                },
-                {
-                    name: "preVerificationGas",
-                    type: "uint256"
-                },
-                {
-                    name: "gasFees",
-                    type: "bytes32"
-                },
-                {
-                    name: "paymasterAndDataHash",
-                    type: "bytes32"
-                }
-            ],
-            [
-                userOp.sender,
-                userOp.nonce,
-                keccak256(userOp.initCode),
-                keccak256(userOp.callData),
-                userOp.accountGasLimits,
-                userOp.preVerificationGas,
-                userOp.gasFees,
-                keccak256(userOp.paymasterAndData)
-            ]
-        )
-    )
-
-    return keccak256(
-        encodeAbiParameters(
-            [
-                {
-                    name: "userOpHash",
-                    type: "bytes32"
-                },
-                {
-                    name: "entryPointAddress",
-                    type: "address"
-                },
-                {
-                    name: "chainId",
-                    type: "uint256"
-                }
-            ],
-            [hash, entryPointAddress, BigInt(chainId)]
-        )
-    )
-}
-
-export const getUserOpHashV08 = async ({
-    userOp,
-    entryPointAddress,
-    publicClient
-}: {
-    userOp: UserOperation07
-    entryPointAddress: Address
-    chainId: number
-    publicClient: PublicClient
-}) => {
-    const packedUserOp = toPackedUserOp(userOp)
-
-    // : concat(["0xef0100", code ?? "0x"])
-    const stateOverrides = getAuthorizationStateOverrides({
-        userOps: [userOp]
-    })
-
-    const hash = await publicClient.readContract({
-        address: entryPointAddress,
-        abi: [
-            {
-                inputs: [
-                    {
-                        components: [
-                            { name: "sender", type: "address" },
-                            { name: "nonce", type: "uint256" },
-                            { name: "initCode", type: "bytes" },
-                            { name: "callData", type: "bytes" },
-                            { name: "accountGasLimits", type: "bytes32" },
-                            { name: "preVerificationGas", type: "uint256" },
-                            { name: "gasFees", type: "bytes32" },
-                            { name: "paymasterAndData", type: "bytes" },
-                            { name: "signature", type: "bytes" }
-                        ],
-                        name: "userOp",
-                        type: "tuple"
-                    }
-                ],
-                name: "getUserOpHash",
-                outputs: [{ name: "", type: "bytes32" }],
-                stateMutability: "view",
-                type: "function"
-            }
-        ],
-        functionName: "getUserOpHash",
-        args: [packedUserOp],
-        stateOverride: [
-            ...Object.keys(stateOverrides).map((address) => ({
-                address: address as Address,
-                code: stateOverrides[address as Address]?.code ?? "0x"
-            }))
-        ]
-    })
-
-    return hash
-}
-
-export const getUserOpHash = ({
-    userOp,
-    entryPointAddress,
-    chainId,
-    publicClient
 }: {
     userOp: UserOperation
     entryPointAddress: Address
     chainId: number
-    publicClient: PublicClient
-}) => {
-    if (isVersion06(userOp)) {
-        return getUserOpHashV06({
-            userOp,
+}): Hex {
+    if (isVersion09(userOp, entryPointAddress)) {
+        const authorization = userOp.eip7702Auth
+            ? {
+                  address: getEip7702AuthAddress(userOp.eip7702Auth),
+                  chainId: userOp.eip7702Auth.chainId,
+                  nonce: userOp.eip7702Auth.nonce,
+                  r: userOp.eip7702Auth.r,
+                  s: userOp.eip7702Auth.s,
+                  yParity: userOp.eip7702Auth.yParity,
+                  v: userOp.eip7702Auth.v
+              }
+            : undefined
+
+        return getUserOperationHash({
+            chainId,
             entryPointAddress,
-            chainId
+            entryPointVersion: "0.9",
+            userOperation: {
+                ...toViemUserOp(userOp),
+                authorization
+            }
         })
     }
 
     if (isVersion08(userOp, entryPointAddress)) {
-        return getUserOpHashV08({
-            userOp,
-            entryPointAddress,
+        const authorization = userOp.eip7702Auth
+            ? {
+                  address: getEip7702AuthAddress(userOp.eip7702Auth),
+                  chainId: userOp.eip7702Auth.chainId,
+                  nonce: userOp.eip7702Auth.nonce,
+                  r: userOp.eip7702Auth.r,
+                  s: userOp.eip7702Auth.s,
+                  yParity: userOp.eip7702Auth.yParity,
+                  v: userOp.eip7702Auth.v
+              }
+            : undefined
+
+        return getUserOperationHash({
             chainId,
-            publicClient
+            entryPointAddress,
+            entryPointVersion: "0.8",
+            userOperation: {
+                ...toViemUserOp(userOp),
+                authorization
+            }
         })
     }
 
-    return getUserOpHashV07({
-        userOp: toPackedUserOp(userOp),
+    if (isVersion07(userOp)) {
+        return getUserOperationHash({
+            chainId,
+            entryPointAddress,
+            entryPointVersion: "0.7",
+            userOperation: toViemUserOp(userOp)
+        })
+    }
+
+    return getUserOperationHash({
+        chainId,
         entryPointAddress,
-        chainId
+        entryPointVersion: "0.6",
+        userOperation: userOp
     })
 }
 
@@ -506,6 +391,48 @@ export function toUnpackedUserOp(
         paymasterPostOpGasLimit: paymasterPostOpGasLimit,
         paymasterData: paymasterData,
         signature: packedUserOp.signature
+    }
+}
+
+// The 0.9 EntryPoint carries paymasterSignature at the end of
+// paymasterAndData: paymasterData ‖ signature ‖ uint16(length) ‖ magic.
+// Splits it back off an unpacked paymasterData, reading the suffix the way
+// the EntryPoint does (UserOperationLib.getPaymasterSignatureLength): data
+// without the magic, a zero length or a length that does not fit carries no
+// signature and is returned unchanged.
+export function splitPaymasterSignature09(paymasterData: Hex | null): {
+    paymasterData: Hex | null
+    paymasterSignature: Hex | null
+} {
+    const magic = "0x22e325a297439656"
+    const suffixSize = 2 + size(magic)
+    const unchanged = { paymasterData, paymasterSignature: null }
+
+    if (!paymasterData) {
+        return unchanged
+    }
+
+    const dataSize = size(paymasterData)
+    if (
+        dataSize < suffixSize ||
+        slice(paymasterData, dataSize - size(magic)).toLowerCase() !== magic
+    ) {
+        return unchanged
+    }
+
+    const suffixStart = dataSize - suffixSize
+    const signatureSize = hexToNumber(
+        slice(paymasterData, suffixStart, suffixStart + 2)
+    )
+    if (signatureSize === 0 || signatureSize > suffixStart) {
+        return unchanged
+    }
+
+    const signatureStart = suffixStart - signatureSize
+    return {
+        paymasterData:
+            signatureStart > 0 ? slice(paymasterData, 0, signatureStart) : null,
+        paymasterSignature: slice(paymasterData, signatureStart, suffixStart)
     }
 }
 
@@ -629,7 +556,7 @@ export const getRequiredPrefund = (userOp: UserOperation): bigint => {
     }
 
     // Paymaster limits count only when a paymaster is set: packing drops them
-    // otherwise (see getPaymasterAndData), so the EntryPoint never bills them.
+    // otherwise (see viem's toPackedUserOperation), so the EntryPoint never bills them.
     // The schema allows them to be non-null with a null paymaster, and counting
     // those phantom limits would inflate the ceiling for free.
     const paymasterGas = userOp.paymaster
@@ -644,4 +571,40 @@ export const getRequiredPrefund = (userOp: UserOperation): bigint => {
         userOp.preVerificationGas
 
     return requiredGas * userOp.maxFeePerGas
+}
+
+export const getViemEntryPointVersion = (
+    userOp: UserOperation,
+    entryPoint: Address
+): EntryPointVersion => {
+    if (isVersion09(userOp, entryPoint)) {
+        return "0.9"
+    }
+
+    if (isVersion08(userOp, entryPoint)) {
+        return "0.8"
+    }
+
+    if (isVersion07(userOp)) {
+        return "0.7"
+    }
+
+    return "0.6"
+}
+
+export const getEntryPointSimulationsAddress = ({
+    version,
+    config
+}: {
+    version: EntryPointVersion
+    config: AltoConfig
+}): Address | undefined => {
+    switch (version) {
+        case "0.9":
+            return config.entrypointSimulationContractV9
+        case "0.8":
+            return config.entrypointSimulationContractV8
+        default:
+            return config.entrypointSimulationContractV7
+    }
 }

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import { type UserOperation07, userOperationSchema } from "@alto/types"
-import type { Address, Hex, PublicClient } from "viem"
+import type { Address, Hex } from "viem"
 import { toHex } from "viem"
 import { describe, expect, test, vi } from "vitest"
 import { encodeUserOp } from "./preVerificationGasCalulator"
@@ -18,8 +18,7 @@ vi.hoisted(() => {
 })
 
 // Regression net for the switch to upstream Alto's viem-based hashing: every
-// output is recomputed offline from the fixture and compared exactly. 0.8
-// hashes need an eth_call today, so the e2e test covers them.
+// output is recomputed offline from the fixture and compared exactly.
 
 type FixtureEntry = {
     id: string
@@ -33,7 +32,10 @@ type FixtureEntry = {
         packedUserOp: Record<string, Hex> | null
         pvgEncoding: Hex
     }
-    expectedChanges: { kind: "accepted" | "regression" }[]
+    expectedChanges: {
+        outputs: string[]
+        kind: "accepted" | "regression" | "rejected"
+    }[]
 }
 
 const fixture: { entries: FixtureEntry[] } = JSON.parse(
@@ -48,25 +50,29 @@ const toCases = (versions: FixtureEntry["entryPointVersion"][]) =>
         .filter((entry) => versions.includes(entry.entryPointVersion))
         .map((entry) => ({ id: entry.id, entry }))
 
-// 0.6 and 0.7 hashing must never touch the client.
-const throwingClient = new Proxy(
-    {},
-    {
-        get: (_target, property) => {
-            throw new Error(`publicClient.${String(property)} was accessed`)
-        }
-    }
-) as PublicClient
+// True when the entry flags its expected change to `output` as one of `kinds`.
+const hasChangeOn = ({
+    entry,
+    output,
+    kinds
+}: {
+    entry: FixtureEntry
+    output: string
+    kinds: FixtureEntry["expectedChanges"][number]["kind"][]
+}) =>
+    entry.expectedChanges.some(
+        (change) =>
+            kinds.includes(change.kind) && change.outputs.includes(output)
+    )
 
 describe("userOp hashing fixture", () => {
     test.each(toCases(["0.6", "0.7"]))(
         "$id: hash matches today's code",
-        async ({ entry }) => {
-            const userOpHash = await getUserOpHash({
+        ({ entry }) => {
+            const userOpHash = getUserOpHash({
                 userOp: userOperationSchema.parse(entry.userOp),
                 entryPointAddress: entry.entryPoint,
-                chainId: entry.chainId,
-                publicClient: throwingClient
+                chainId: entry.chainId
             })
 
             expect(userOpHash).toBe(entry.expected.userOpHash)
@@ -112,8 +118,29 @@ describe("userOp hashing fixture", () => {
         }
     )
 
-    test.todo(
-        "0.8 hashes are checked offline once PR 2 makes hashing local (upstream #604)"
+    // Entries whose #604 change on userOpHash is flagged "rejected"
+    // (v08-7702-short-no-auth-delegated) are never hashed: upstream #712
+    // (ZER-1451) rejects them at ingress, see src/rpc/rpcHandler.test.ts.
+    test.each(
+        toCases(["0.8"]).filter(
+            ({ entry }) =>
+                !hasChangeOn({
+                    entry,
+                    output: "userOpHash",
+                    kinds: ["regression", "rejected"]
+                })
+        )
+    )(
+        "$id: 0.8 hash matches the EntryPoint's recorded hash offline",
+        ({ entry }) => {
+            expect(
+                getUserOpHash({
+                    userOp: userOperationSchema.parse(entry.userOp),
+                    entryPointAddress: entry.entryPoint,
+                    chainId: entry.chainId
+                })
+            ).toBe(entry.expected.userOpHash)
+        }
     )
 
     test("fixture covers every version and marks the expected changes", () => {
@@ -154,12 +181,18 @@ describe("userOp hashing fixture", () => {
             "v08-7702-short-no-data-auth"
         ])
 
-        const regressions = fixture.entries.flatMap((entry) =>
-            entry.expectedChanges
-                .filter((change) => change.kind === "regression")
-                .map(() => entry.id)
-        )
-        expect(regressions).toEqual(["v08-7702-short-no-auth-delegated"])
+        const idsWithChangeKind = (
+            kind: FixtureEntry["expectedChanges"][number]["kind"]
+        ) =>
+            fixture.entries.flatMap((entry) =>
+                entry.expectedChanges
+                    .filter((change) => change.kind === kind)
+                    .map(() => entry.id)
+            )
+        expect(idsWithChangeKind("regression")).toEqual([])
+        expect(idsWithChangeKind("rejected")).toEqual([
+            "v08-7702-short-no-auth-delegated"
+        ])
     })
 
     test("short 0x7702 factory survives parsing", () => {

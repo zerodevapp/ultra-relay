@@ -141,4 +141,55 @@ describe("RedisOutstandingQueue round-trip", () => {
 
         expect(readBack?.submissionAttempts).toBe(2)
     })
+
+    it("reads a 0.9 userOp with paymasterSignature and eip7702Auth back unchanged", async () => {
+        const entryPoint09 = "0x433709009B8330FDa32311DF1C2AFA402eD8D009"
+        const userOpInfo: UserOpInfo = {
+            userOp: {
+                sender: "0x1111111111111111111111111111111111111111",
+                nonce: 0n,
+                factory: "0x7702",
+                factoryData: null,
+                callData: "0x",
+                callGasLimit: 100_000n,
+                verificationGasLimit: 100_000n,
+                preVerificationGas: 100_000n,
+                maxPriorityFeePerGas: 1n,
+                maxFeePerGas: 1n,
+                paymaster: "0x00000000000000000000000000000000000000AA",
+                paymasterVerificationGasLimit: 30_000n,
+                paymasterPostOpGasLimit: 20_000n,
+                paymasterData: "0xdeadbeef",
+                paymasterSignature: `0x${"ab".repeat(65)}`,
+                signature: "0x",
+                eip7702Auth: {
+                    address: "0x00000000000000000000000000000000000000cc",
+                    chainId: 1,
+                    nonce: 3,
+                    r: `0x${"11".repeat(32)}`,
+                    s: `0x${"22".repeat(32)}`,
+                    v: 27n,
+                    yParity: 0
+                }
+            },
+            userOpHash: `0x${"44".repeat(32)}`,
+            addedToMempool: Date.now(),
+            submissionAttempts: 0
+        }
+
+        await createRedisOutstandingQueue({
+            config,
+            entryPoint: entryPoint09,
+            redisEndpoint
+        }).add(userOpInfo)
+        // A fresh queue reads only what Redis stored; the queue keeps no
+        // copy in memory.
+        const readBack = await createRedisOutstandingQueue({
+            config,
+            entryPoint: entryPoint09,
+            redisEndpoint
+        }).peek()
+
+        expect(readBack).toEqual(userOpInfo)
+    })
 })

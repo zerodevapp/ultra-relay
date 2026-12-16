@@ -27,7 +27,10 @@ const validateUserOp = ({ userOp }: { userOp: UserOperation }) => {
             userOp.paymaster ||
             userOp.paymasterData ||
             userOp.paymasterPostOpGasLimit ||
-            userOp.paymasterVerificationGasLimit
+            userOp.paymasterVerificationGasLimit ||
+            // diverges from upstream #655: upstream's guard predates 0.9's
+            // paymasterSignature and lets it through, see ADR 0008
+            ("paymasterSignature" in userOp && userOp.paymasterSignature)
         ) {
             throw new RpcError(
                 "Paymaster is not supported for boosted user operations. All paymaster fields must be empty"
