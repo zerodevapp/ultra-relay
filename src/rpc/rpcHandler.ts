@@ -261,8 +261,8 @@ export class RpcHandler {
 
     async validateEip7702Auth({
         userOp,
-        validateSender = false
-    }: { userOp: UserOperation; validateSender?: boolean }): Promise<
+        validateSignature
+    }: { userOp: UserOperation; validateSignature: boolean }): Promise<
         [boolean, string]
     > {
         if (!userOp.eip7702Auth) {
@@ -279,9 +279,39 @@ export class RpcHandler {
                 ? userOp.eip7702Auth.address
                 : userOp.eip7702Auth.contractAddress
 
+        // Validate ECDSA signature components during submission only
+        // (during estimation, users send stub authorizations with dummy r/s)
+        if (validateSignature) {
+            // diverges from upstream #709: our RPC schema accepts an empty hex
+            // ("0x") for r and s, and BigInt("0x") throws, which the RPC
+            // server returns as an internal error; reject it like zero, see
+            // ADR 0008
+            if (
+                userOp.eip7702Auth.r === "0x" ||
+                userOp.eip7702Auth.s === "0x"
+            ) {
+                return [
+                    false,
+                    "Invalid EIP-7702 authorization: Invalid ECDSA signature (r and s must be in [1, secp256k1.n))"
+                ]
+            }
+
+            const SECP256K1_N =
+                0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n
+            const r = BigInt(userOp.eip7702Auth.r)
+            const s = BigInt(userOp.eip7702Auth.s)
+
+            if (r < 1n || r >= SECP256K1_N || s < 1n || s >= SECP256K1_N) {
+                return [
+                    false,
+                    "Invalid EIP-7702 authorization: Invalid ECDSA signature (r and s must be in [1, secp256k1.n))"
+                ]
+            }
+        }
+
         // Fetch onchain data in parallel
         const [sender, nonceOnChain, delegateCode] = await Promise.all([
-            validateSender
+            validateSignature
                 ? recoverAuthorizationAddress({
                       authorization: {
                           address: delegationDesignator,

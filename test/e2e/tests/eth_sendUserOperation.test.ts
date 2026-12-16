@@ -27,7 +27,8 @@ import {
     entryPoint06Address,
     entryPoint07Address,
     entryPoint08Address,
-    entryPoint09Address
+    entryPoint09Address,
+    formatUserOperationRequest
 } from "viem/account-abstraction"
 import {
     generatePrivateKey,
@@ -841,6 +842,210 @@ describe.each([
                     args: [owner.address]
                 })
             ).toEqual(trackerNonce + 1n)
+        })
+
+        test.each([
+            {
+                testName: "r is zero",
+                field: "r" as const,
+                value: "0x0" as Hex
+            },
+            {
+                testName: "s is zero",
+                field: "s" as const,
+                value: "0x0" as Hex
+            },
+            {
+                testName: "r exceeds secp256k1 curve order",
+                field: "r" as const,
+                value: "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" as Hex
+            },
+            {
+                testName: "s exceeds secp256k1 curve order",
+                field: "s" as const,
+                value: "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" as Hex
+            },
+            {
+                testName: "r equals secp256k1 curve order (boundary)",
+                field: "r" as const,
+                value: "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141" as Hex
+            }
+        ])(
+            "Should reject 7702Auth with invalid ECDSA signature: $testName",
+            async ({ field, value }) => {
+                const privateKey = generatePrivateKey()
+                const client = await getSmartAccountClient({
+                    entryPointVersion,
+                    privateKey,
+                    anvilRpc,
+                    altoRpc,
+                    use7702: true
+                })
+
+                const owner = privateKeyToAccount(privateKey)
+
+                const authorization = await owner.signAuthorization({
+                    chainId: foundry.id,
+                    nonce: await publicClient.getTransactionCount({
+                        address: owner.address
+                    }),
+                    contractAddress:
+                        getSimple7702AccountImplementationAddress(
+                            entryPointVersion
+                        )
+                })
+
+                // Prepare with valid authorization first, then invalidate
+                const op = (await client.prepareUserOperation({
+                    calls: [
+                        {
+                            to: zeroAddress,
+                            data: "0x",
+                            value: 0n
+                        }
+                    ],
+                    authorization
+                })) as UserOperation
+
+                if (op.authorization) {
+                    op.authorization[field] = value
+                }
+
+                op.signature = await client.account.signUserOperation(op)
+
+                try {
+                    await client.sendUserOperation(op)
+                    expect.fail("Must throw")
+                } catch (err) {
+                    expect(err).toBeInstanceOf(BaseError)
+                    const error = err as BaseError
+
+                    expect(error.name).toBe("UserOperationExecutionError")
+                    expect(error.details).toMatch(/Invalid ECDSA signature/)
+
+                    const rpcError = error.walk(
+                        (e) => e instanceof RpcRequestError
+                    ) as RpcRequestError
+                    expect(rpcError).toBeDefined()
+                    expect(rpcError.code).toBe(-32602) // ValidationErrors.InvalidFields
+                }
+            }
+        )
+
+        // The RPC schema accepts an empty hex ("0x") for r and s. It must get
+        // the same range-check error as zero, not an internal error.
+        test.each([
+            { testName: "r is empty", field: "r" as const },
+            { testName: "s is empty", field: "s" as const }
+        ])(
+            "Should reject 7702Auth with an empty ECDSA signature component: $testName",
+            async ({ field }) => {
+                const privateKey = generatePrivateKey()
+                const client = await getSmartAccountClient({
+                    entryPointVersion,
+                    privateKey,
+                    anvilRpc,
+                    altoRpc,
+                    use7702: true
+                })
+
+                const owner = privateKeyToAccount(privateKey)
+
+                const authorization = await owner.signAuthorization({
+                    chainId: foundry.id,
+                    nonce: await publicClient.getTransactionCount({
+                        address: owner.address
+                    }),
+                    contractAddress:
+                        getSimple7702AccountImplementationAddress(
+                            entryPointVersion
+                        )
+                })
+
+                const op = (await client.prepareUserOperation({
+                    calls: [
+                        {
+                            to: zeroAddress,
+                            data: "0x",
+                            value: 0n
+                        }
+                    ],
+                    authorization
+                })) as UserOperation
+
+                op.signature = await client.account.signUserOperation(op)
+
+                // viem's request formatter calls BigInt on r and s, which
+                // throws on "0x", so empty the field after formatting and
+                // send the raw request.
+                const request = formatUserOperationRequest(op)
+                if (request.eip7702Auth) {
+                    request.eip7702Auth[field] = "0x"
+                }
+
+                try {
+                    await client.request({
+                        method: "eth_sendUserOperation",
+                        params: [request, entryPoint]
+                    })
+                    expect.fail("Must throw")
+                } catch (err) {
+                    expect(err).toBeInstanceOf(BaseError)
+                    const error = err as BaseError
+
+                    expect(error.details).toBe(
+                        "Invalid EIP-7702 authorization: Invalid ECDSA signature (r and s must be in [1, secp256k1.n))"
+                    )
+
+                    const rpcError = error.walk(
+                        (e) => e instanceof RpcRequestError
+                    ) as RpcRequestError
+                    expect(rpcError).toBeInstanceOf(RpcRequestError)
+                    expect(rpcError.code).toBe(-32602) // ValidationErrors.InvalidFields
+                }
+            }
+        )
+
+        test("Should estimate userOp with 7702Auth whose stub signature is out of range", async () => {
+            const privateKey = generatePrivateKey()
+            const client = await getSmartAccountClient({
+                entryPointVersion,
+                privateKey,
+                anvilRpc,
+                altoRpc,
+                use7702: true
+            })
+
+            const owner = privateKeyToAccount(privateKey)
+
+            const authorization = await owner.signAuthorization({
+                chainId: foundry.id,
+                nonce: await publicClient.getTransactionCount({
+                    address: owner.address
+                }),
+                contractAddress:
+                    getSimple7702AccountImplementationAddress(entryPointVersion)
+            })
+
+            // Estimation skips the ECDSA range check, because clients
+            // estimate with stub authorizations that carry dummy r and s.
+            const gasEstimate = await client.estimateUserOperationGas({
+                calls: [
+                    {
+                        to: zeroAddress,
+                        data: "0x",
+                        value: 0n
+                    }
+                ],
+                authorization: {
+                    ...authorization,
+                    r: "0x0",
+                    s: "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                }
+            })
+
+            expect(gasEstimate.callGasLimit).toBeGreaterThan(0n)
+            expect(gasEstimate.verificationGasLimit).toBeGreaterThan(0n)
         })
 
         test.each([

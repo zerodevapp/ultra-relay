@@ -207,7 +207,7 @@ export async function addToMempoolIfValid({
         timed(rpcHandler.logger, "validateEip7702Auth", logCtx, () =>
             rpcHandler.validateEip7702Auth({
                 userOp,
-                validateSender: true
+                validateSignature: true
             })
         )
     ])
