@@ -6,6 +6,7 @@ import {
     pimlicoSendUserOperationNowSchema
 } from "@alto/types"
 import {
+    dropNullPaymasterSignature,
     getUserOpHash,
     getViemEntryPointVersion,
     parseUserOpReceipt
@@ -23,8 +24,12 @@ export const pimlicoSendUserOperationNowHandler = createMethodHandler({
             )
         }
 
-        const [userOp, entryPoint] = params
+        const [receivedUserOp, entryPoint] = params
         rpcHandler.ensureEntryPointIsSupported(entryPoint)
+        const userOp = dropNullPaymasterSignature({
+            userOp: receivedUserOp,
+            entryPoint
+        })
 
         // Validate userOp fields (sync - fail fast before expensive async checks)
         const [fieldsValid, fieldsError] = rpcHandler.validateUserOpFields({

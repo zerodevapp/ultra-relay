@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs"
 import {
+    type UserOperation,
     type UserOperation07,
     type UserOperation09,
     userOperationSchema
 } from "@alto/types"
 import { type Address, type Hex, getAddress, size } from "viem"
 import {
+    entryPoint07Address,
     entryPoint08Address,
     entryPoint09Address,
     getUserOperationHash,
@@ -15,6 +17,7 @@ import { describe, expect, it, test, vi } from "vitest"
 import { encodeHandleOpsCalldata } from "../executor/utils"
 import { minBigInt } from "./bigInt"
 import {
+    dropNullPaymasterSignature,
     getRequiredPrefund,
     getUserOpHash,
     splitPaymasterSignature09,
@@ -450,5 +453,72 @@ describe("validatePaymasterSignature", () => {
                 entryPoint: entryPoint09Address
             })
         ).toBeNull()
+    })
+})
+
+describe("dropNullPaymasterSignature", () => {
+    const rpcUserOp = {
+        sender: "0x1111111111111111111111111111111111111111",
+        nonce: "0x5",
+        callData: "0x1234",
+        callGasLimit: "0x186a0",
+        verificationGasLimit: "0x30d40",
+        preVerificationGas: "0xc350",
+        maxFeePerGas: "0xa",
+        maxPriorityFeePerGas: "0x2",
+        paymaster: "0x3333333333333333333333333333333333333333",
+        paymasterVerificationGasLimit: "0x7530",
+        paymasterPostOpGasLimit: "0x4e20",
+        paymasterData: "0xdeadbeef",
+        paymasterSignature: null,
+        signature: "0x5678"
+    }
+    const parse = () => Object.freeze(userOperationSchema.parse(rpcUserOp))
+    const hash = (userOp: UserOperation, entryPoint: Address) =>
+        getUserOpHash({ userOp, entryPointAddress: entryPoint, chainId: 1 })
+    const stringify = (userOp: UserOperation) =>
+        JSON.stringify(userOp, (_k, v) =>
+            typeof v === "bigint" ? v.toString() : v
+        )
+
+    test.each([
+        { name: "0.7", entryPoint: entryPoint07Address },
+        { name: "0.8", entryPoint: entryPoint08Address }
+    ])(
+        "returns a copy without the key on $name, hash unchanged",
+        ({ entryPoint }) => {
+            const userOp = parse()
+            const result = dropNullPaymasterSignature({ userOp, entryPoint })
+            expect("paymasterSignature" in result).toBe(false)
+            expect(stringify(result)).not.toContain("paymasterSignature")
+            expect(hash(result, entryPoint)).toBe(hash(userOp, entryPoint))
+            // the input is left alone
+            expect("paymasterSignature" in userOp).toBe(true)
+        }
+    )
+
+    test("keeps a 0.9 userOp unchanged", () => {
+        const userOp = parse()
+        const result = dropNullPaymasterSignature({
+            userOp,
+            entryPoint: entryPoint09Address
+        })
+        expect(result).toBe(userOp)
+        expect(result).toHaveProperty("paymasterSignature", null)
+    })
+
+    test("keeps a non-null signature (rejected later by D14)", () => {
+        const userOp = Object.freeze(
+            userOperationSchema.parse({
+                ...rpcUserOp,
+                paymasterSignature: `0x${"ab".repeat(65)}`
+            })
+        )
+        expect(
+            dropNullPaymasterSignature({
+                userOp,
+                entryPoint: entryPoint08Address
+            })
+        ).toBe(userOp)
     })
 })

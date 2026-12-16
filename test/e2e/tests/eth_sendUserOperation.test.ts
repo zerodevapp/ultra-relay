@@ -1570,6 +1570,42 @@ describe.each([
             }
         })
 
+        // The strict request schemas parse a 0.7/0.8 userOp carrying the key
+        // as the 0.9 shape; the relay drops the null so the stored userOp
+        // still parses under the old schemas during a rolling deploy.
+        test("Should accept an explicit null paymasterSignature before EntryPoint 0.9", async (ctx) => {
+            if (entryPointVersion !== "0.7" && entryPointVersion !== "0.8") {
+                ctx.skip()
+            }
+
+            const client = await getSmartAccountClient({
+                entryPointVersion,
+                anvilRpc,
+                altoRpc
+            })
+
+            const op = (await client.prepareUserOperation({
+                calls: [{ to: TO_ADDRESS, value: VALUE, data: "0x" }]
+            })) as UserOperation
+            op.signature = await client.account.signUserOperation(op)
+
+            const request = {
+                ...formatUserOperationRequest(op),
+                paymasterSignature: null
+            }
+
+            await client.request({
+                method: "eth_estimateUserOperationGas",
+                params: [request, entryPoint]
+            })
+
+            const userOpHash = await client.request({
+                method: "eth_sendUserOperation",
+                params: [request, entryPoint]
+            })
+            await client.waitForUserOperationReceipt({ hash: userOpHash })
+        })
+
         // viem hashes odd-length hex left-padded while ABI encoding puts it
         // on chain right-padded, so the request schema rejects it.
         test("Should reject odd-length callData on send and estimation", async () => {

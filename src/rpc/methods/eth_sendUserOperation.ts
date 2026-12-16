@@ -20,7 +20,11 @@ import {
 import { type Hex, size } from "viem"
 import { getBundleCaps } from "../../executor/bundleCaps"
 import { calculateAA95GasFloor } from "../../executor/utils"
-import { getNonceKeyAndSequence, getUserOpHash } from "../../utils/userop"
+import {
+    dropNullPaymasterSignature,
+    getNonceKeyAndSequence,
+    getUserOpHash
+} from "../../utils/userop"
 import { createMethodHandler } from "../createMethodHandler"
 import type { RpcHandler } from "../rpcHandler"
 
@@ -90,7 +94,7 @@ const getUserOpValidationResult = async (
 
 export async function addToMempoolIfValid({
     rpcHandler,
-    userOp,
+    userOp: receivedUserOp,
     entryPoint,
     apiVersion,
     boost = false,
@@ -104,6 +108,12 @@ export async function addToMempoolIfValid({
     receivedAt?: number
 }): Promise<{ userOpHash: Hex; result: "added" | "queued" }> {
     rpcHandler.ensureEntryPointIsSupported(entryPoint)
+
+    // Shared by eth_sendUserOperation and boost_sendUserOperation
+    const userOp = dropNullPaymasterSignature({
+        userOp: receivedUserOp,
+        entryPoint
+    })
 
     // Validate userOp fields (sync - fail fast before expensive async checks)
     const [fieldsValid, fieldsError] = rpcHandler.validateUserOpFields({

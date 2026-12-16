@@ -54,6 +54,31 @@ export function isVersion08(
     return entryPointAddress.startsWith("0x433708")
 }
 
+// The request schemas are ordered 06/07/08/09 and strict, so a 0.7/0.8 userOp
+// that carries a null paymasterSignature key parses as the 0.9 shape. Stored
+// with that key, it fails the strict 0.7/0.8 schema of an older pod popping it
+// from the shared Redis store during a rolling deploy and is lost. Null is not
+// packed or hashed, so dropping the key changes nothing else. Returns a copy
+// because the RPC params are frozen; a userOp that needs no change is returned
+// as is.
+export function dropNullPaymasterSignature({
+    userOp,
+    entryPoint
+}: {
+    userOp: UserOperation
+    entryPoint: Address
+}): UserOperation {
+    if (
+        !("paymasterSignature" in userOp) ||
+        userOp.paymasterSignature != null ||
+        isVersion09(userOp, entryPoint)
+    ) {
+        return userOp
+    }
+    const { paymasterSignature: _dropped, ...rest } = userOp as UserOperation09
+    return rest as UserOperation
+}
+
 // Type predicate to check if the UserOperation is v0.9
 export function isVersion09(
     operation: UserOperation,
