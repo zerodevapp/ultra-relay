@@ -160,6 +160,48 @@ describe("validateUserOpFields", () => {
         })
     })
 
+    // viem treats "0x" as a present signature and hashes only the magic; the
+    // 0.9 EntryPoint reads length 0 as no signature and hashes the whole
+    // paymasterAndData, so our hash and the on-chain one would disagree.
+    describe("empty paymasterSignature on EntryPoint 0.9", () => {
+        test.each([false, true])(
+            "rejects paymasterSignature 0x (isEstimation: %s)",
+            (isEstimation) => {
+                expect(
+                    rpcHandler.validateUserOpFields({
+                        userOp: { ...userOp, paymasterSignature: "0x" },
+                        entryPoint: entryPoint09Address,
+                        isEstimation
+                    })
+                ).toEqual([
+                    false,
+                    "paymasterSignature must be non-empty or omitted"
+                ])
+            }
+        )
+
+        test.each([false, true])(
+            "accepts an omitted or non-empty paymasterSignature (isEstimation: %s)",
+            (isEstimation) => {
+                const { paymasterSignature: _, ...omitted } = userOp
+
+                for (const candidate of [
+                    omitted,
+                    userOp,
+                    { ...userOp, paymasterSignature: paymasterSignature65 }
+                ]) {
+                    expect(
+                        rpcHandler.validateUserOpFields({
+                            userOp: candidate,
+                            entryPoint: entryPoint09Address,
+                            isEstimation
+                        })
+                    ).toEqual([true, ""])
+                }
+            }
+        )
+    })
+
     // Spec D14: viem packs paymasterSignature for any version, so on 0.7 or
     // 0.8 our hash and the EntryPoint's would disagree.
     describe("paymasterSignature before EntryPoint 0.9 (spec D14)", () => {

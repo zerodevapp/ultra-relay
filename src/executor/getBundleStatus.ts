@@ -12,7 +12,8 @@ export type BundleTransactionReceipt = Awaited<
 
 export type BundleIncluded = {
     status: "included"
-    userOpReceipts: Record<Hex, UserOperationReceipt>
+    // Lacks a userOp whose UserOperationEvent the receipt does not carry.
+    userOpReceipts: Partial<Record<Hex, UserOperationReceipt>>
     transactionHash: Hex
     blockNumber: bigint
     receipt: BundleTransactionReceipt
@@ -42,7 +43,8 @@ export type BundleStatus<
 // Return the status of the bundling transaction.
 export const getBundleStatus = async ({
     publicClient,
-    submittedBundle
+    submittedBundle,
+    logger
 }: {
     submittedBundle: SubmittedBundleInfo
     publicClient: PublicClient
@@ -60,13 +62,14 @@ export const getBundleStatus = async ({
         )
     )
 
-    return bundleStatusFromReceipts(bundle, receipts)
+    return bundleStatusFromReceipts(bundle, receipts, logger)
 }
 
 // Also used for the receipt a sync send returns, so both paths agree.
 export const bundleStatusFromReceipts = (
     bundle: SubmittedBundleInfo["bundle"],
-    receipts: (BundleTransactionReceipt | undefined)[]
+    receipts: (BundleTransactionReceipt | undefined)[],
+    logger: Logger
 ): BundleStatus => {
     const included = receipts.find((receipt) => receipt?.status === "success")
 
@@ -74,10 +77,25 @@ export const bundleStatusFromReceipts = (
     if (included) {
         const { userOps } = bundle
         const { blockNumber, transactionHash } = included
-        const userOpDetails: Record<Hex, UserOperationReceipt> = {}
+        const userOpDetails: Partial<Record<Hex, UserOperationReceipt>> = {}
 
         for (const { userOpHash } of userOps) {
-            userOpDetails[userOpHash] = parseUserOpReceipt(userOpHash, included)
+            // diverges from upstream #604: upstream lets this throw fail the
+            // status check of every pending bundle and shut the relay down.
+            // The receipt lacks the userOp's event when our local hash
+            // differs from the EntryPoint's, so leave it out, log it and keep
+            // the others' receipts, see ADR 0008
+            try {
+                userOpDetails[userOpHash] = parseUserOpReceipt(
+                    userOpHash,
+                    included
+                )
+            } catch (err) {
+                logger.error(
+                    { err, userOpHash, transactionHash },
+                    "included bundle has no UserOperationEvent for this userOp, our userOpHash differs from the EntryPoint's"
+                )
+            }
         }
 
         return {

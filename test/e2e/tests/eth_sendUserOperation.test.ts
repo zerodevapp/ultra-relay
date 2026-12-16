@@ -1514,5 +1514,101 @@ describe.each([
             ) as RpcRequestError
             expect(rpcError.code).toBe(-32602) // ValidationErrors.InvalidFields
         })
+
+        // viem hashes an empty paymasterSignature as present, the 0.9
+        // EntryPoint as absent, so once mined the relay could not match the
+        // userOp's receipt.
+        test("Should reject an empty paymasterSignature on estimation and send (EntryPoint 0.9 only)", async (ctx) => {
+            if (entryPointVersion !== "0.9") {
+                ctx.skip()
+            }
+
+            const client = await getSmartAccountClient({
+                entryPointVersion,
+                anvilRpc,
+                altoRpc
+            })
+
+            const calls = [{ to: TO_ADDRESS, value: VALUE, data: "0x" as Hex }]
+
+            const estimationError = await client
+                .estimateUserOperationGas({
+                    calls,
+                    paymaster,
+                    paymasterData: "0xdeadbeef",
+                    paymasterSignature: "0x"
+                } as Parameters<typeof client.estimateUserOperationGas>[0])
+                .catch((err: unknown) => err)
+
+            // Prepared with a real signature, then emptied and signed, as a
+            // sender would to get the userOp past every other check.
+            const op = (await client.prepareUserOperation({
+                calls,
+                paymaster,
+                paymasterData: "0xdeadbeef",
+                paymasterSignature: `0x${"ab".repeat(65)}`
+            } as Parameters<
+                typeof client.prepareUserOperation
+            >[0])) as UserOperation<"0.9">
+            op.paymasterSignature = "0x"
+            op.signature = await client.account.signUserOperation(op)
+
+            const sendError = await client
+                .sendUserOperation(op)
+                .catch((err: unknown) => err)
+
+            for (const error of [estimationError, sendError]) {
+                expect(error).toBeInstanceOf(BaseError)
+                expect((error as BaseError).details).toBe(
+                    "paymasterSignature must be non-empty or omitted"
+                )
+
+                const rpcError = (error as BaseError).walk(
+                    (e) => e instanceof RpcRequestError
+                ) as RpcRequestError
+                expect(rpcError.code).toBe(-32602) // ValidationErrors.InvalidFields
+            }
+        })
+
+        // viem hashes odd-length hex left-padded while ABI encoding puts it
+        // on chain right-padded, so the request schema rejects it.
+        test("Should reject odd-length callData on send and estimation", async () => {
+            const client = await getSmartAccountClient({
+                entryPointVersion,
+                anvilRpc,
+                altoRpc
+            })
+
+            const op = (await client.prepareUserOperation({
+                calls: [{ to: TO_ADDRESS, value: VALUE, data: "0x" }]
+            })) as UserOperation
+            op.signature = await client.account.signUserOperation(op)
+
+            const request = {
+                ...formatUserOperationRequest(op),
+                callData: "0xabc" as Hex
+            }
+
+            for (const method of [
+                "eth_sendUserOperation",
+                "eth_estimateUserOperationGas"
+            ] as const) {
+                const error = await client
+                    .request({ method, params: [request, entryPoint] })
+                    .catch((err: unknown) => err)
+
+                expect(error).toBeInstanceOf(BaseError)
+                expect((error as BaseError).details).toContain(
+                    "not valid hex bytes: odd number of hex digits"
+                )
+
+                // Every request-schema rejection answers
+                // ValidationErrors.InvalidRequest, as upstream does.
+                const rpcError = (error as BaseError).walk(
+                    (e) => e instanceof RpcRequestError
+                ) as RpcRequestError
+                expect(rpcError.code).toBe(-32601)
+            }
+        })
     }
 )

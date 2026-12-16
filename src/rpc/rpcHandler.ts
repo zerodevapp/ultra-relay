@@ -185,6 +185,19 @@ export class RpcHandler {
             ]
         }
 
+        // diverges from upstream #655: rejects an empty paymasterSignature on
+        // EntryPoint 0.9. viem treats "0x" as present and hashes only the
+        // magic, while the EntryPoint reads length 0 as no signature and
+        // hashes the whole paymasterAndData, so the hashes would disagree and
+        // the mined userOp's receipt could not be found, see ADR 0008
+        if (
+            "paymasterSignature" in userOp &&
+            userOp.paymasterSignature === "0x" &&
+            isVersion09(userOp, entryPoint)
+        ) {
+            return [false, "paymasterSignature must be non-empty or omitted"]
+        }
+
         // Skip gas/field checks during estimation
         if (isEstimation) {
             return [true, ""]

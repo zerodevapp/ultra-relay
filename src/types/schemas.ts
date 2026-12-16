@@ -27,6 +27,14 @@ export const hexDataSchema = z
     .regex(hexDataPattern, { message: "not valid hex data" })
     .transform((val) => val as Hex)
 
+// diverges from upstream #604: userOp byte fields must hold whole bytes. viem
+// hashes an odd digit count left-padded ("0xabc" as 0x0abc) while ABI encoding
+// puts it on chain right-padded, so our userOp hash and the EntryPoint's would
+// disagree and the mined userOp's receipt could not be found, see ADR 0008
+const hexBytesSchema = hexDataSchema.refine((val) => val.length % 2 === 0, {
+    message: "not valid hex bytes: odd number of hex digits"
+})
+
 export const hexData32Schema = z
     .string()
     .regex(hexData32Pattern, { message: "not valid 32-byte hex data" })
@@ -115,15 +123,15 @@ const userOperation06Schema = z
     .object({
         sender: addressSchema,
         nonce: hexNumberSchema,
-        initCode: hexDataSchema,
-        callData: hexDataSchema,
+        initCode: hexBytesSchema,
+        callData: hexBytesSchema,
         callGasLimit: hexNumberSchema,
         verificationGasLimit: hexNumberSchema,
         preVerificationGas: hexNumberSchema,
         maxPriorityFeePerGas: hexNumberSchema,
         maxFeePerGas: hexNumberSchema,
-        paymasterAndData: hexDataSchema,
-        signature: hexDataSchema,
+        paymasterAndData: hexBytesSchema,
+        signature: hexBytesSchema,
         eip7702Auth: signedAuthorizationSchema.optional().nullable()
     })
     .strict()
@@ -139,11 +147,11 @@ const userOperation07Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        factoryData: hexDataSchema
+        factoryData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        callData: hexDataSchema,
+        callData: hexBytesSchema,
         callGasLimit: hexNumberSchema,
         verificationGasLimit: hexNumberSchema,
         preVerificationGas: hexNumberSchema,
@@ -161,11 +169,11 @@ const userOperation07Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        paymasterData: hexDataSchema
+        paymasterData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        signature: hexDataSchema,
+        signature: hexBytesSchema,
         eip7702Auth: signedAuthorizationSchema.optional().nullable()
     })
     .strict()
@@ -180,11 +188,11 @@ const userOperation08Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        factoryData: hexDataSchema
+        factoryData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        callData: hexDataSchema,
+        callData: hexBytesSchema,
         callGasLimit: hexNumberSchema,
         verificationGasLimit: hexNumberSchema,
         preVerificationGas: hexNumberSchema,
@@ -202,11 +210,11 @@ const userOperation08Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        paymasterData: hexDataSchema
+        paymasterData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        signature: hexDataSchema,
+        signature: hexBytesSchema,
         eip7702Auth: signedAuthorizationSchema.optional().nullable()
     })
     .strict()
@@ -221,11 +229,11 @@ const userOperation09Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        factoryData: hexDataSchema
+        factoryData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        callData: hexDataSchema,
+        callData: hexBytesSchema,
         callGasLimit: hexNumberSchema,
         verificationGasLimit: hexNumberSchema,
         preVerificationGas: hexNumberSchema,
@@ -243,15 +251,15 @@ const userOperation09Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        paymasterData: hexDataSchema
+        paymasterData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        paymasterSignature: hexDataSchema
+        paymasterSignature: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        signature: hexDataSchema,
+        signature: hexBytesSchema,
         eip7702Auth: signedAuthorizationSchema.optional().nullable()
     })
     .strict()
@@ -261,15 +269,15 @@ const partialUserOperation06Schema = z
     .object({
         sender: addressSchema,
         nonce: hexNumberSchema,
-        initCode: hexDataSchema,
-        callData: hexDataSchema,
+        initCode: hexBytesSchema,
+        callData: hexBytesSchema,
         callGasLimit: hexNumberSchema.default(1n),
         verificationGasLimit: hexNumberSchema.default(1n),
         preVerificationGas: hexNumberSchema.default(1n),
         maxPriorityFeePerGas: hexNumberSchema.default(1n),
         maxFeePerGas: hexNumberSchema.default(1n),
-        paymasterAndData: hexDataSchema,
-        signature: hexDataSchema,
+        paymasterAndData: hexBytesSchema,
+        signature: hexBytesSchema,
         eip7702Auth: partialAuthorizationSchema.optional().nullable()
     })
     .strict()
@@ -285,11 +293,11 @@ const partialUserOperation07Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        factoryData: hexDataSchema
+        factoryData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        callData: hexDataSchema,
+        callData: hexBytesSchema,
         callGasLimit: hexNumberSchema.default(1n),
         verificationGasLimit: hexNumberSchema.default(1n),
         preVerificationGas: hexNumberSchema.default(1n),
@@ -307,11 +315,11 @@ const partialUserOperation07Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        paymasterData: hexDataSchema
+        paymasterData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        signature: hexDataSchema,
+        signature: hexBytesSchema,
         eip7702Auth: partialAuthorizationSchema.optional().nullable()
     })
     .strict()
@@ -326,11 +334,11 @@ const partialUserOperation08Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        factoryData: hexDataSchema
+        factoryData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        callData: hexDataSchema,
+        callData: hexBytesSchema,
         callGasLimit: hexNumberSchema.default(1n),
         verificationGasLimit: hexNumberSchema.default(1n),
         preVerificationGas: hexNumberSchema.default(1n),
@@ -348,11 +356,11 @@ const partialUserOperation08Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        paymasterData: hexDataSchema
+        paymasterData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        signature: hexDataSchema,
+        signature: hexBytesSchema,
         eip7702Auth: partialAuthorizationSchema.optional().nullable()
     })
     .strict()
@@ -367,11 +375,11 @@ const partialUserOperation09Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        factoryData: hexDataSchema
+        factoryData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        callData: hexDataSchema,
+        callData: hexBytesSchema,
         callGasLimit: hexNumberSchema.default(1n),
         verificationGasLimit: hexNumberSchema.default(1n),
         preVerificationGas: hexNumberSchema.default(1n),
@@ -389,15 +397,15 @@ const partialUserOperation09Schema = z
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        paymasterData: hexDataSchema
+        paymasterData: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        paymasterSignature: hexDataSchema
+        paymasterSignature: hexBytesSchema
             .nullable()
             .optional()
             .transform((val) => val ?? null),
-        signature: hexDataSchema,
+        signature: hexBytesSchema,
         eip7702Auth: partialAuthorizationSchema.optional().nullable()
     })
     .strict()

@@ -336,6 +336,24 @@ describe("ExecutorManager stale block watchdog", () => {
         expect(getBundleStatuses).toHaveBeenCalledTimes(2)
     })
 
+    // watchBlocks does not await onBlock, so a rejection there would be
+    // unhandled and shut the relay down.
+    it("logs a failed block tick instead of rejecting the block listener", async () => {
+        const { executorManager, getBundleStatuses, emitBlock, logger } =
+            createHarness()
+        const error = new Error("status check failed")
+
+        getBundleStatuses.mockRejectedValueOnce(error)
+
+        executorManager.startWatchingBlocks()
+
+        await expect(emitBlock(7n)).resolves.toBeUndefined()
+        expect(logger.error).toHaveBeenCalledWith(
+            { err: error, blockNumber: "0x7" },
+            "error while handling block"
+        )
+    })
+
     it("keeps reconciling after a failed watchdog tick", async () => {
         const { executorManager, getBundleStatuses } = createHarness()
 
@@ -561,13 +579,22 @@ describe("handleBlock fee and branch dependencies", () => {
         return { gas, baseFee }
     }
 
-    // Emits a block and records when the run settles. The rejection
-    // observer is attached at once, so a failing run is never unhandled.
-    const startRun = (h: Harness, number = 1n, block?: unknown) => {
+    // Runs handleBlock on a block and records when the run settles. The
+    // rejection observer is attached at once, so a failing run is never
+    // unhandled. Calls handleBlock itself: the block listener logs a
+    // rejection instead of passing it on.
+    const startRun = (
+        h: Harness,
+        number = 1n,
+        block: unknown = { number, baseFeePerGas: 1n }
+    ) => {
         const state: { settled: boolean; error?: unknown } = {
             settled: false
         }
-        const done = h.emitBlock(number, block).then(
+        const { handleBlock } = h.executorManager as unknown as {
+            handleBlock: (block: unknown) => Promise<void>
+        }
+        const done = handleBlock.call(h.executorManager, block).then(
             () => {
                 state.settled = true
             },
@@ -2690,7 +2717,8 @@ describe("sendBundleToExecutor with a sync send receipt", () => {
 
         expect(vi.mocked(bundleStatusFromReceipts)).toHaveBeenLastCalledWith(
             expect.anything(),
-            [expect.objectContaining({ status: "reverted" })]
+            [expect.objectContaining({ status: "reverted" })],
+            expect.anything()
         )
         expect(send.rpcRequest).toHaveBeenCalledWith({
             method: "eth_getTransactionReceipt",

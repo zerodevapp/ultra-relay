@@ -632,7 +632,10 @@ describe("BundleManager.processIncludedBundle", () => {
         expect(h.updateUserOpIncludedStatus).toHaveBeenCalledTimes(1)
     })
 
-    it("B9: an op without a receipt fails alone; the rest complete", async () => {
+    // An op has no receipt when the EntryPoint emitted its event under another
+    // hash. The bundle landed, so the op ran: it closes as included in the
+    // bundle's tx instead of staying submitted, with nothing receipt-bound.
+    it("B9: an op without a receipt closes as included; the rest complete", async () => {
         const h = createHarness()
         h.setUserOpStatus.mockResolvedValue(undefined)
         const [op1, op2, op3] = [1, 2, 3].map(makeUserOpInfo)
@@ -644,11 +647,22 @@ describe("BundleManager.processIncludedBundle", () => {
         const run = h.runBundle([op1, op2, op3], status)
         await run.done
 
-        // processIncludedUserOp (unchanged) reads receipt.success after the
-        // status write, so op 2 fails there. Before this change, op 3 never ran.
-        expect(run.state.error).toBeInstanceOf(TypeError)
+        expect(run.state).toEqual({ settled: true })
+        for (const op of [op1, op2, op3]) {
+            expect(h.setUserOpStatus).toHaveBeenCalledWith(op.userOpHash, {
+                status: "included",
+                transactionHash: TX
+            })
+        }
+        expect(h.inclusionLogs()).toHaveLength(3)
+        expect(calledHashes(h.cacheSet)).toEqual(hashes([op1, op3]))
         expect(calledHashes(h.emitIncludedOnChain)).toEqual(hashes([op1, op3]))
-        expect(h.updateUserOpIncludedStatus).toHaveBeenCalledTimes(2)
+        expect(h.emitExecutionRevertedOnChain).not.toHaveBeenCalled()
+        expect(h.updateUserOpIncludedStatus.mock.calls).toEqual([
+            [USER_OP, ENTRY_POINT, false],
+            [USER_OP, ENTRY_POINT, false],
+            [USER_OP, ENTRY_POINT, false]
+        ])
     })
 })
 
