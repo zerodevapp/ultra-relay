@@ -219,23 +219,25 @@ function parseRow(cells: string[]): ServiceRow {
         throw new Error("service is empty")
     }
     if (!(positiveInteger.test(chainId) && Number.isSafeInteger(+chainId))) {
-        throw new Error(`chainId "${chainId}" is not a positive integer`)
+        throw new Error("chainId must be a positive integer")
     }
-    // The cell is not echoed: it may be an RPC URL pasted by mistake.
+    // No error below echoes a cell: it may be an RPC URL or a key pasted by mistake.
     if (!environmentVariableName.test(rpcUrlEnv)) {
         throw new Error(
             "rpcUrlEnv must name an environment variable (letters, digits, underscores), not hold the RPC URL"
         )
     }
     if (!isAddress(utility)) {
-        throw new Error(`utilityAddress "${utility}" is not an address`)
+        throw new Error("utilityAddress must be a 0x-prefixed 20-byte address")
     }
     if (deployer !== "" && !isAddress(deployer)) {
-        throw new Error(`deterministicDeployer "${deployer}" is not an address`)
+        throw new Error(
+            "deterministicDeployer must be empty or a 0x-prefixed 20-byte address"
+        )
     }
     const addressesInConfig = inConfig.toLowerCase()
     if (addressesInConfig !== "yes" && addressesInConfig !== "no") {
-        throw new Error(`addressesInConfig "${inConfig}" is not yes or no`)
+        throw new Error("addressesInConfig must be yes or no")
     }
     return {
         service,

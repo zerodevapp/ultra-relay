@@ -285,6 +285,11 @@ function readOptions() {
 
 async function main(): Promise<boolean> {
     const { input, output, service, deploy, assertDeployed } = readOptions()
+    // Before the CSV is read: a key pasted into it must never be printed.
+    const utilityKey = process.env.UTILITY_PRIVATE_KEY ?? ""
+    if (utilityKey !== "") {
+        secrets.push(utilityKey, utilityKey.replace(/^0x/, ""))
+    }
     const rows = parseServiceRows(readFileSync(input, "utf8")).filter(
         (row) => service === undefined || row.service === service
     )

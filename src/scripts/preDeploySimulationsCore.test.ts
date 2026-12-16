@@ -235,6 +235,38 @@ describe("parseServiceRows", () => {
         ).toThrow(/line 2 \(service "relay-a"\).*chainId/)
     })
 
+    test.each([
+        [
+            "utilityAddress",
+            (key: string) => `relay-a,31337,RPC_URL_A,${key},,no`
+        ],
+        [
+            "deterministicDeployer",
+            (key: string) =>
+                `relay-a,31337,RPC_URL_A,${utilityAddress},${key},no`
+        ],
+        [
+            "chainId",
+            (key: string) => `relay-a,${key},RPC_URL_A,${utilityAddress},,no`
+        ],
+        [
+            "addressesInConfig",
+            (key: string) => `relay-a,31337,RPC_URL_A,${utilityAddress},,${key}`
+        ]
+    ])("does not echo a pasted key from %s", (column, makeLine) => {
+        const key = "ab".repeat(32)
+        let message = ""
+        try {
+            parseServiceRows(`${header}\n${makeLine(key)}\n`)
+        } catch (error) {
+            message = (error as Error).message
+        }
+        expect(message).toMatch(
+            new RegExp(`line 2 \\(service "relay-a"\\).*${column}`)
+        )
+        expect(message).not.toContain(key)
+    })
+
     test("rejects a duplicate service, naming the row", () => {
         const line = `relay-a,31337,RPC_URL_A,${utilityAddress},,no`
         expect(() => parseServiceRows(`${header}\n${line}\n${line}\n`)).toThrow(
