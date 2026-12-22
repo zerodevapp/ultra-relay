@@ -95,15 +95,13 @@ export function createMetrics(registry: Registry, register = true) {
         labelNames: ["status"] as const,
         registers
     })
-    const transactionCosts = new Gauge({
-        name: "ultra_relay_transaction_costs_eth",
-        help: "Cost of transactions in ETH (gas_used * effective_gas_price)",
-        labelNames: [
-            "userOpHash",
-            "transactionHash",
-            "executor_wallet",
-            "transaction_status"
-        ] as const,
+    // Added once per transaction. Never label this with a hash: each value
+    // becomes a series held until the process restarts (ZER-1509). Costs of
+    // single transactions are in the "bundle transaction cost" log line.
+    const transactionCosts = new Counter({
+        name: "ultra_relay_transaction_costs_eth_total",
+        help: "Total cost of mined bundle transactions, in the chain's native token (gas_used * effective_gas_price + L1 fee)",
+        labelNames: ["executor_wallet", "status"] as const,
         registers
     })
 
