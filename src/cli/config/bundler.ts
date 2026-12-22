@@ -235,6 +235,7 @@ export const serverArgsSchema = z.object({
 
 export const rpcArgsSchema = z.object({
     "rpc-url": z.string().url(),
+    "validation-fallback-rpc-url": z.string().url().optional(),
     "rpc-basic-auth-username": z.string().optional(),
     "rpc-basic-auth-password": z.string().optional(),
     "send-transaction-rpc-url": z.string().url().optional(),

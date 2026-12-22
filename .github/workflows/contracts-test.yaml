@@ -18,7 +18,8 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
-          version: nightly
+          # Match e2e.yaml and install-dependencies so contract compilation uses the same remappings.
+          version: v1.9.0
 
       - name: Run Forge build
         run: |
