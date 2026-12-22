@@ -3,6 +3,8 @@ import type {
     UserOperation06,
     UserOperationBundle
 } from "@alto/types"
+import { createMetrics } from "@alto/utils"
+import { Registry } from "prom-client"
 import type { Address, Hex } from "viem"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { ExecutorManager, summarizePass } from "./executorManager"
@@ -131,12 +133,14 @@ const createHarness = (
         maxPriorityFeePerGas: 1n
     })
 
+    const transactionCosts = { inc: vi.fn() }
+
     const executorManager = new ExecutorManager({
         // Narrow stubs: only the block-reconcile path is under test.
         config: config as any,
         executor: {} as any,
         mempool: {} as any,
-        metrics: { transactionCosts: { set: vi.fn() } } as any,
+        metrics: { transactionCosts } as any,
         gasPriceManager: { tryGetNetworkGasPrice } as any,
         senderManager: { getAllWallets: () => [] } as any,
         bundleManager: bundleManager as any,
@@ -171,6 +175,7 @@ const createHarness = (
         getBaseFee,
         potentiallyResubmitBundle,
         updateTransactionCostMetrics,
+        transactionCosts,
         replaceTransaction,
         watchBlocks,
         unwatch,
@@ -198,7 +203,7 @@ const includedStatus = {
     // destructures it before its own try.
     receipt: {
         transactionHash: "0xtx",
-        from: "0xexecutor",
+        from: "0x000000000000000000000000000000000000dead",
         gasUsed: 21_000n,
         effectiveGasPrice: 1_000_000_000n
     }
@@ -979,15 +984,18 @@ describe("handleBlock fee and branch dependencies", () => {
         includedWork.resolve()
         await flush()
         expect(h.updateTransactionCostMetrics.mock.calls).toEqual([
-            [
-                includedStatus.receipt,
-                ["0xincluded-0", "0xincluded-1"],
-                "included"
-            ]
+            [includedStatus.receipt, "included"]
         ])
         expect(h.updateTransactionCostMetrics.mock.calls[0][0]).toBe(
             includedStatus.receipt
         )
+        // The bundle holds two userOperations but is one transaction.
+        expect(h.transactionCosts.inc.mock.calls).toEqual([
+            [
+                { executor_wallet: EXECUTOR_CHECKSUMMED, status: "included" },
+                0.000021
+            ]
+        ])
 
         revertedWork.resolve()
         await flush()
@@ -996,7 +1004,6 @@ describe("handleBlock fee and branch dependencies", () => {
         expect(h.updateTransactionCostMetrics).toHaveBeenCalledTimes(2)
         expect(h.updateTransactionCostMetrics.mock.calls[1]).toEqual([
             revertedStatus.receipt,
-            ["0xreverted-0"],
             "reverted"
         ])
         expect(h.updateTransactionCostMetrics.mock.calls[1][0]).toBe(
@@ -1140,8 +1147,7 @@ describe("handleBlock fee and branch dependencies", () => {
 
 type UpdateTransactionCostMetrics = (
     receipt: unknown,
-    userOpHashes: Hex[],
-    transactionStatus: string
+    status: "included" | "reverted"
 ) => void
 
 // The method touches only this.logger and this.metrics, so it can be
@@ -1157,7 +1163,9 @@ const hash = (n: number) => `0x${n.toString(16).padStart(64, "0")}` as Hex
 const MINED = hash(1)
 const USER_OP_A = hash(9)
 const USER_OP_B = hash(10)
+// Receipts carry the address as the node returned it, usually lowercase.
 const EXECUTOR = "0x000000000000000000000000000000000000dead"
+const EXECUTOR_CHECKSUMMED = "0x000000000000000000000000000000000000dEaD"
 
 // 21_000 gas at 1 gwei = 0.000021 ETH
 const minedReceipt = {
@@ -1168,82 +1176,80 @@ const minedReceipt = {
 }
 
 const makeManager = () => {
-    const set = vi.fn()
+    const inc = vi.fn()
+    const info = vi.fn()
     const warn = vi.fn()
     const error = vi.fn()
 
     return {
-        set,
+        inc,
+        info,
         warn,
         error,
         manager: {
-            logger: { warn, error },
-            metrics: { transactionCosts: { set } }
+            logger: { info, warn, error },
+            metrics: { transactionCosts: { inc } }
         }
     }
 }
 
 describe("updateTransactionCostMetrics", () => {
-    it("labels the gauge with the mined hash and the executor wallet", () => {
-        const { manager, set } = makeManager()
+    it.each(["included", "reverted"] as const)(
+        "adds and logs the cost of an %s transaction under its checksummed wallet",
+        (status) => {
+            const { manager, inc, info } = makeManager()
 
-        updateTransactionCostMetrics.call(
-            manager,
-            minedReceipt,
-            [USER_OP_A],
-            "included"
-        )
+            updateTransactionCostMetrics.call(manager, minedReceipt, status)
 
-        expect(set).toHaveBeenCalledTimes(1)
-        expect(set).toHaveBeenCalledWith(
-            {
-                userOpHash: USER_OP_A,
-                transactionHash: MINED,
-                executor_wallet: EXECUTOR,
-                transaction_status: "included"
-            },
-            0.000021
-        )
-    })
+            expect(inc.mock.calls).toEqual([
+                [{ executor_wallet: EXECUTOR_CHECKSUMMED, status }, 0.000021]
+            ])
+            expect(info.mock.calls).toEqual([
+                [
+                    {
+                        transactionHash: MINED,
+                        executor: EXECUTOR_CHECKSUMMED,
+                        status,
+                        costEth: 0.000021
+                    },
+                    "bundle transaction cost"
+                ]
+            ])
+        }
+    )
 
-    it("writes one sample per userOp sharing cost and hash", () => {
-        const { manager, set } = makeManager()
+    // One series per transaction ran production Prometheus out of memory
+    // (ZER-1509). A real registry, because a stub accepts any labels.
+    it("keeps one series per wallet and status however many transactions land", async () => {
+        const metrics = createMetrics(new Registry())
+        const { manager } = makeManager()
+        const wallets = [EXECUTOR, "0x000000000000000000000000000000000000beef"]
 
-        updateTransactionCostMetrics.call(
-            manager,
-            minedReceipt,
-            [USER_OP_A, USER_OP_B],
-            "included"
-        )
+        for (let n = 0; n < 100; n++) {
+            updateTransactionCostMetrics.call(
+                { ...manager, metrics },
+                {
+                    ...minedReceipt,
+                    transactionHash: hash(n),
+                    from: wallets[n % 2]
+                },
+                n % 4 < 2 ? "included" : "reverted"
+            )
+        }
 
-        expect(set).toHaveBeenCalledTimes(2)
-        expect(set.mock.calls.map(([labels]) => labels.userOpHash)).toEqual([
-            USER_OP_A,
-            USER_OP_B
-        ])
-        for (const [labels, value] of set.mock.calls) {
-            expect(labels.transactionHash).toBe(MINED)
-            expect(value).toBe(0.000021)
+        const { values } = await metrics.transactionCosts.get()
+        expect(values).toHaveLength(4)
+        for (const { labels, value } of values) {
+            expect(Object.keys(labels).sort()).toEqual([
+                "executor_wallet",
+                "status"
+            ])
+            expect(value).toBeCloseTo(25 * 0.000021, 12)
         }
     })
 
-    it("still records cost for a reverted bundle", () => {
-        const { manager, set } = makeManager()
-
-        updateTransactionCostMetrics.call(
-            manager,
-            { ...minedReceipt, status: "reverted" },
-            [USER_OP_A],
-            "reverted"
-        )
-
-        expect(set).toHaveBeenCalledTimes(1)
-        expect(set.mock.calls[0][0].transaction_status).toBe("reverted")
-        expect(set.mock.calls[0][1]).toBe(0.000021)
-    })
-
     it("warns and records nothing when the receipt has no gas price", () => {
-        const { manager, set, warn, error } = makeManager()
+        const { manager, inc, info, warn, error } = makeManager()
 
         updateTransactionCostMetrics.call(
             manager,
@@ -1253,31 +1259,27 @@ describe("updateTransactionCostMetrics", () => {
                 gasUsed: 21_000n,
                 effectiveGasPrice: null
             },
-            [USER_OP_A],
             "included"
         )
 
-        expect(set).not.toHaveBeenCalled()
+        expect(inc).not.toHaveBeenCalled()
+        expect(info).not.toHaveBeenCalled()
         expect(warn).toHaveBeenCalledTimes(1)
         expect(warn.mock.calls[0][0]).toEqual({ transactionHash: MINED })
         expect(error).not.toHaveBeenCalled()
     })
 
-    it("swallows a gauge failure and logs it as an error", () => {
-        const { manager, warn, error, set } = makeManager()
-        set.mockImplementation(() => {
+    it("still logs the cost when the counter fails", () => {
+        const { manager, info, warn, error, inc } = makeManager()
+        inc.mockImplementation(() => {
             throw new Error("registry exploded")
         })
 
         expect(() =>
-            updateTransactionCostMetrics.call(
-                manager,
-                minedReceipt,
-                [USER_OP_A],
-                "included"
-            )
+            updateTransactionCostMetrics.call(manager, minedReceipt, "included")
         ).not.toThrow()
 
+        expect(info).toHaveBeenCalledTimes(1)
         expect(error).toHaveBeenCalledTimes(1)
         expect(error.mock.calls[0][1]).toBe(
             "Failed to update transaction cost metrics"

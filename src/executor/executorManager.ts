@@ -2,7 +2,6 @@ import type { GasPriceManager } from "@alto/handlers"
 import type { Mempool } from "@alto/mempool"
 import type {
     BundlingMode,
-    HexData32,
     SubmittedBundleInfo,
     UserOpInfo,
     UserOperationBundle
@@ -22,7 +21,8 @@ import {
     type Block,
     type Hex,
     type WatchBlocksReturnType,
-    formatTransactionReceipt
+    formatTransactionReceipt,
+    getAddress
 } from "viem"
 import type { AltoConfig } from "../createConfig"
 import type { BundleManager } from "./bundleManager"
@@ -761,11 +761,7 @@ export class ExecutorManager {
                     blockReceivedTimestamp
                 })
             }
-            this.updateTransactionCostMetrics(
-                rpcReceipt,
-                submittedBundle.bundle.userOps.map((op) => op.userOpHash),
-                bundleStatus.status
-            )
+            this.updateTransactionCostMetrics(rpcReceipt, bundleStatus.status)
         } catch (err) {
             this.logger.error(
                 { err, transactionHash: receipt.transactionHash },
@@ -817,15 +813,14 @@ export class ExecutorManager {
 
     private updateTransactionCostMetrics(
         receipt: BundleTransactionReceipt,
-        userOperationHashes: HexData32[],
-        transactionStatus: string
+        status: "included" | "reverted"
     ) {
         const { transactionHash } = receipt
 
         try {
-            const actualCostInEth = computeTransactionCostEth(receipt)
+            const costEth = computeTransactionCostEth(receipt)
 
-            if (actualCostInEth === undefined) {
+            if (costEth === undefined) {
                 this.logger.warn(
                     { transactionHash },
                     "Skipping transaction cost metrics: receipt has neither effectiveGasPrice nor gasPrice"
@@ -833,18 +828,17 @@ export class ExecutorManager {
                 return
             }
 
-            // Record cost for each userOp in the bundle since they share the transaction
-            for (const userOpHash of userOperationHashes) {
-                this.metrics.transactionCosts.set(
-                    {
-                        userOpHash,
-                        transactionHash,
-                        executor_wallet: receipt.from,
-                        transaction_status: transactionStatus
-                    },
-                    actualCostInEth
-                )
-            }
+            // Checksummed like the wallet balance gauge and the other executor
+            // log fields, so the same wallet matches across them.
+            const executor = getAddress(receipt.from)
+            this.logger.info(
+                { transactionHash, executor, status, costEth },
+                "bundle transaction cost"
+            )
+            this.metrics.transactionCosts.inc(
+                { executor_wallet: executor, status },
+                costEth
+            )
         } catch (error) {
             this.logger.error(
                 { error, transactionHash },
@@ -931,9 +925,6 @@ export class ExecutorManager {
                     // Track transaction costs for included bundles
                     this.updateTransactionCostMetrics(
                         bundleStatus.receipt,
-                        submittedBundle.bundle.userOps.map(
-                            (op) => op.userOpHash
-                        ),
                         bundleStatus.status
                     )
                 }
@@ -951,9 +942,6 @@ export class ExecutorManager {
                     // Track transaction costs for reverted bundles
                     this.updateTransactionCostMetrics(
                         bundleStatus.receipt,
-                        submittedBundle.bundle.userOps.map(
-                            (op) => op.userOpHash
-                        ),
                         bundleStatus.status
                     )
                 }
