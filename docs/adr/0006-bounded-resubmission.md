@@ -244,6 +244,12 @@ file (the CLI flag is required and its comma-separated form needs at least one
 key); the bundler logs a warning at startup in that case, because no bundle
 can be sent and simulation would run without a sender.
 
+The RPC gas estimate (`rpc-gas-estimate`) uses the same sender and names it as
+beneficiary, for the same reason: a paymaster that accepts only the executors
+reverts an estimate sent from the utility wallet, which rejects the whole
+bundle. With no executor key it falls back to the utility wallet. This mirrors
+upstream Alto 2fef849b.
+
 ### M2. The counter: mirror upstream
 
 We reuse the per-user-operation `submissionAttempts` field, as upstream's
