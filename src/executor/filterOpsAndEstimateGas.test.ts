@@ -1,8 +1,13 @@
-import type { UserOpInfo, UserOperationBundle } from "@alto/types"
+import {
+    EntryPointV06Abi,
+    type UserOpInfo,
+    type UserOperationBundle
+} from "@alto/types"
 import pino from "pino"
 import {
     type Address,
     type Hex,
+    decodeFunctionData,
     encodeAbiParameters,
     encodeErrorResult
 } from "viem"
@@ -66,19 +71,30 @@ const encodeResult = (rejected: { userOpHash: Hex; revertReason: Hex }[]) =>
         [{ gasUsed: 200_000n, balanceChange: 1n, rejectedUserOps: rejected }]
     )
 
-const makeConfig = (call: (args: { account?: Address }) => unknown) =>
-    ({
-        executorPrivateKeys: [
+const makeConfig = (
+    call: (args: { account?: Address }) => unknown,
+    {
+        rpcGasEstimate = false,
+        executorPrivateKeys = [
             { address: EXECUTOR },
             { address: OTHER_EXECUTOR }
         ],
+        estimateGas
+    }: {
+        rpcGasEstimate?: boolean
+        executorPrivateKeys?: { address: Address }[]
+        estimateGas?: (args: { account: Address; data: Hex }) => unknown
+    } = {}
+) =>
+    ({
+        executorPrivateKeys,
         pimlicoSimulationContract: SIMULATION,
         utilityWalletAddress: UTILITY,
         fixedGasLimitForEstimation: 10_000_000n,
         codeOverrideSupport: false,
         chainType: "default",
-        rpcGasEstimate: false,
-        publicClient: { call: vi.fn(call) }
+        rpcGasEstimate,
+        publicClient: { call: vi.fn(call), estimateGas }
     }) as unknown as AltoConfig
 
 const run = (config: AltoConfig) =>
@@ -125,5 +141,39 @@ describe("filterOpsAndEstimateGas simulation sender", () => {
         const config = { executorPrivateKeys: [] } as unknown as AltoConfig
 
         expect(getEthCallSender({ config })).toBeUndefined()
+    })
+})
+
+describe("rpc gas estimate sender", () => {
+    const estimate = async (executorPrivateKeys?: { address: Address }[]) => {
+        const estimateGas = vi.fn(
+            async (_args: { account: Address; data: Hex }) => 500_000n
+        )
+        const config = makeConfig(async () => ({ data: encodeResult([]) }), {
+            rpcGasEstimate: true,
+            executorPrivateKeys,
+            estimateGas
+        })
+
+        const result = await run(config)
+
+        expect(result.status).toBe("success")
+        const { account, data } = estimateGas.mock.calls[0][0]
+        const { args } = decodeFunctionData({ abi: EntryPointV06Abi, data })
+        return { account, beneficiary: args?.[1] }
+    }
+
+    it("estimates from the first executor, which is also the beneficiary", async () => {
+        const { account, beneficiary } = await estimate()
+
+        expect(account).toBe(EXECUTOR)
+        expect(beneficiary).toBe(EXECUTOR)
+    })
+
+    it("falls back to the utility wallet when no executor key is configured", async () => {
+        const { account, beneficiary } = await estimate([])
+
+        expect(account).toBe(UTILITY)
+        expect(beneficiary).toBe(UTILITY)
     })
 })
