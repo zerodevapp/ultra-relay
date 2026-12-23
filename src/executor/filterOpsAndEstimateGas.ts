@@ -429,7 +429,9 @@ export async function filterOpsAndEstimateGas({
         const bundleGasUsed =
             filterOpsResult.gasUsed + 21_000n + offChainOverhead.gasUsed
 
-        // Find gasLimit needed for this bundle
+        // Find gasLimit needed for this bundle. An RPC estimate is sent from an
+        // executor: paymasters allowlist the executors that bundle, not the
+        // utility wallet. Mirrors upstream Alto 2fef849b.
         const bundleGasLimit = await timed(
             logger,
             "getBundleGasLimit",
@@ -439,7 +441,7 @@ export async function filterOpsAndEstimateGas({
                     config,
                     userOpBundle: userOpsToBundle,
                     entryPoint,
-                    executorAddress: beneficiary
+                    executorAddress: getEthCallSender({ config }) ?? beneficiary
                 })
         )
 
