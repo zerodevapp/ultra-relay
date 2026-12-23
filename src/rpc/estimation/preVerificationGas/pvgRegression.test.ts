@@ -3,10 +3,7 @@ import type { UserOperation } from "@alto/types"
 import { type Address, type Hex, concat, pad, toHex } from "viem"
 import { describe, expect, test, vi } from "vitest"
 import type { AltoConfig } from "../../../createConfig"
-import {
-    calcExecutionPvgComponent,
-    calcL2PvgComponent
-} from "../../../utils/preVerificationGasCalulator"
+import { calcExecutionPvgComponent, calcL2PvgComponent } from "./index"
 
 // The calculator reaches utils/logger, which builds a Logtail transport at
 // module load when BETTER_STACK_TOKEN is set.

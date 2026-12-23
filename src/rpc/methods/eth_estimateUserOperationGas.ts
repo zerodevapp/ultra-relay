@@ -8,16 +8,16 @@ import {
 } from "@alto/types"
 import { maxBigInt, scaleBigIntByPercent } from "../../utils/bigInt"
 import {
-    calcExecutionPvgComponent,
-    calcL2PvgComponent
-} from "../../utils/preVerificationGasCalulator"
-import {
     deepHexlify,
     dropNullPaymasterSignature,
     isVersion06,
     isVersion07
 } from "../../utils/userop"
 import { createMethodHandler } from "../createMethodHandler"
+import {
+    calcExecutionPvgComponent,
+    calcL2PvgComponent
+} from "../estimation/preVerificationGas"
 import { getEntryPointDepositOverride } from "../estimation/utils"
 import type { RpcHandler } from "../rpcHandler"
 

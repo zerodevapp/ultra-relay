@@ -10,10 +10,7 @@ import {
 import type * as validation from "@alto/types"
 import {
     addLogContext,
-    calcExecutionPvgComponent,
-    calcL2PvgComponent,
     getAAError,
-    getSerializedHandleOpsTx,
     scaleBigIntByPercent,
     timed
 } from "@alto/utils"
@@ -26,6 +23,11 @@ import {
     getUserOpHash
 } from "../../utils/userop"
 import { createMethodHandler } from "../createMethodHandler"
+import {
+    calcExecutionPvgComponent,
+    calcL2PvgComponent,
+    getSerializedHandleOpsTx
+} from "../estimation/preVerificationGas"
 import type { RpcHandler } from "../rpcHandler"
 
 const validatePvg = async (

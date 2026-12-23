@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { fileURLToPath } from "node:url"
+import { encodeUserOp } from "@alto/rpc/estimation/preVerificationGas/encodeUserOp"
 import {
     type UserOperation,
     type UserOperation06,
@@ -9,7 +10,6 @@ import {
     type UserOperation08,
     userOperationSchema
 } from "@alto/types"
-import { encodeUserOp } from "@alto/utils/preVerificationGasCalulator"
 import { deepHexlify, getUserOpHash, toPackedUserOp } from "@alto/utils/userop"
 import {
     http,

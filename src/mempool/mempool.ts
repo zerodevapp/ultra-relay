@@ -20,7 +20,6 @@ import {
     getAAError,
     getAddressFromInitCodeOrPaymasterAndData,
     getNonceKeyAndSequence,
-    getSerializedHandleOpsTx,
     getUserOpHash,
     getViemEntryPointVersion,
     isVersion06,
@@ -35,6 +34,7 @@ import { generatePrivateKey, privateKeyToAddress } from "viem/accounts"
 import type { AltoConfig } from "../createConfig"
 import { bundleByteThreshold, getBundleCaps } from "../executor/bundleCaps"
 import { calculateAA95GasFloor } from "../executor/utils"
+import { getSerializedHandleOpsTx } from "../rpc/estimation/preVerificationGas"
 import type { Monitor } from "./monitoring"
 import {
     type InterfaceReputationManager,

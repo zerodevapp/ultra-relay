@@ -3,7 +3,7 @@ import { type UserOperation07, userOperationSchema } from "@alto/types"
 import type { Address, Hex } from "viem"
 import { toHex } from "viem"
 import { describe, expect, test, vi } from "vitest"
-import { encodeUserOp } from "./preVerificationGasCalulator"
+import { encodeUserOp } from "../rpc/estimation/preVerificationGas/encodeUserOp"
 import {
     deepHexlify,
     getUserOpHash,

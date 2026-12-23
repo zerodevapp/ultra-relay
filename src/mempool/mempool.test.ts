@@ -14,7 +14,6 @@ import {
 import type { Metrics } from "@alto/utils"
 import {
     getAddressFromInitCodeOrPaymasterAndData,
-    getSerializedHandleOpsTx,
     getUserOpHash,
     scaleBigIntByPercent
 } from "@alto/utils"
@@ -32,6 +31,7 @@ import {
 import type { AltoConfig } from "../createConfig"
 import { bundleByteThreshold, getBundleCaps } from "../executor/bundleCaps"
 import { calculateAA95GasFloor } from "../executor/utils"
+import { getSerializedHandleOpsTx } from "../rpc/estimation/preVerificationGas"
 import {
     INFRASTRUCTURE_FAILURE_REASONS,
     MAX_RESUBMITS_REASON,
