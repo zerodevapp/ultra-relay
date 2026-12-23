@@ -175,6 +175,7 @@ const makeConfig = (overrides: Record<string, unknown> = {}) =>
         supportsEip7623: false,
         supportsEip7976: false,
         supportsEip2780: false,
+        supportsEip8037: false,
         transactionGasStipend: 21_000n,
         calldataZeroByteGas: 4n,
         calldataNonZeroByteGas: 16n,

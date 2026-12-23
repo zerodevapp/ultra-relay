@@ -19,6 +19,7 @@ vi.hoisted(() => {
 const config = {
     supportsEip7976: false,
     supportsEip2780: false,
+    supportsEip8037: false,
     transactionGasStipend: 21000n,
     calldataZeroByteGas: 4n,
     calldataNonZeroByteGas: 16n,
