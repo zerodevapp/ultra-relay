@@ -11,9 +11,11 @@ import {
     encodeHandleOpsCalldata,
     getAuthorizationList,
     getAuthorizationListFromUserOps,
+    getBundleGasLimit,
     getCalldataFloorGas,
     getEip7702AuthGas,
-    getLocalBundleGasLimit
+    getLocalBundleGasLimit,
+    getRefundReserveGas
 } from "./utils"
 
 // The RPC method reaches utils/logger, which builds a Logtail transport at
@@ -90,6 +92,7 @@ const off = {
 const eip7623 = { ...off, supportsEip7623: true } as AltoConfig
 const eip7976 = { ...off, supportsEip7976: true } as AltoConfig
 const eip2780 = { ...off, supportsEip2780: true } as AltoConfig
+const eip8037 = { ...off, supportsEip8037: true } as AltoConfig
 const both = { ...eip7623, supportsEip7976: true } as AltoConfig
 
 const op: UserOperation = {
@@ -117,6 +120,24 @@ const op7702: UserOperation = {
         s: `0x${"02".repeat(32)}`,
         yParity: 0
     }
+}
+
+const op07: UserOperation = {
+    sender: senderA,
+    nonce: 1n,
+    factory: null,
+    factoryData: null,
+    callData: op.callData,
+    callGasLimit: 200_000n,
+    verificationGasLimit: 150_000n,
+    preVerificationGas: 60_000n,
+    maxFeePerGas: 1_000_000_000n,
+    maxPriorityFeePerGas: 1_000_000_000n,
+    paymaster: null,
+    paymasterVerificationGasLimit: null,
+    paymasterPostOpGasLimit: null,
+    paymasterData: null,
+    signature: op.signature
 }
 
 // Almost no execution gas, so the calldata floor decides the limit.
@@ -154,6 +175,56 @@ describe("getEip7702AuthGas", () => {
 
     it("is zero without authorizations", () => {
         expect(getEip7702AuthGas({ config: eip2780, userOps: [op] })).toBe(0n)
+    })
+})
+
+describe("getRefundReserveGas", () => {
+    const paymaster: Address = "0x3333333333333333333333333333333333333333"
+    const reserve = (userOps: UserOperation[], config = eip8037) =>
+        getRefundReserveGas({ config, userOps })
+
+    it.each([
+        {
+            version: "0.6",
+            selfPaying: op,
+            sponsored: { ...op, paymasterAndData: paymaster }
+        },
+        {
+            version: "0.7",
+            selfPaying: op07,
+            sponsored: {
+                ...op07,
+                paymaster,
+                paymasterVerificationGasLimit: 50_000n,
+                paymasterPostOpGasLimit: 0n,
+                paymasterData: "0x"
+            }
+        }
+    ] as {
+        version: string
+        selfPaying: UserOperation
+        sponsored: UserOperation
+    }[])(
+        "reserves for fee-paying userOps without a paymaster on $version",
+        ({ selfPaying, sponsored }) => {
+            const boosted = {
+                ...selfPaying,
+                maxFeePerGas: 0n,
+                maxPriorityFeePerGas: 0n
+            }
+            const userOps = [selfPaying, selfPaying, sponsored, boosted]
+
+            expect(reserve(userOps)).toBe(195_840n)
+            expect(reserve([sponsored])).toBe(0n)
+            expect(reserve([boosted])).toBe(0n)
+            expect(reserve(userOps, off)).toBe(0n)
+        }
+    )
+
+    // The refund is unused prefund, and the prefund is gas x maxFeePerGas.
+    it("depends on maxFeePerGas, not on the priority fee", () => {
+        expect(reserve([{ ...op, maxPriorityFeePerGas: 0n }])).toBe(97_920n)
+        expect(reserve([{ ...op, maxFeePerGas: 0n }])).toBe(0n)
     })
 })
 
@@ -269,6 +340,48 @@ describe("getLocalBundleGasLimit", () => {
         ).toBe(1_407_176n)
     })
 
+    it("adds the refund reserve before the 105% margin", () => {
+        const aa95GasFloor = calculateAA95GasFloor({
+            userOps: [op],
+            beneficiary
+        })
+
+        expect(
+            getLocalBundleGasLimit({
+                config: eip8037,
+                userOps: [op],
+                beneficiary
+            })
+        ).toBe(scaleBigIntByPercent(aa95GasFloor + 97_920n, 105n))
+    })
+
+    it("adds the refund reserve to the authorization gas", () => {
+        const args = { userOps: [op, op7702], beneficiary }
+
+        expect(
+            getLocalBundleGasLimit({
+                config: { ...eip2780, supportsEip8037: true },
+                ...args
+            })
+        ).toBe(
+            scaleBigIntByPercent(
+                calculateAA95GasFloor(args) + 235_606n + 195_840n,
+                105n
+            )
+        )
+    })
+
+    // The refund is execution gas too.
+    it("adds nothing for a refund when the calldata floor wins", () => {
+        expect(
+            getLocalBundleGasLimit({
+                config: { ...eip7976, supportsEip8037: true },
+                userOps: [bigOp],
+                beneficiary
+            })
+        ).toBe(1_407_176n)
+    })
+
     // Packing calls this for every candidate userOp and already has the sum.
     it("encodes no userOp when given the sum with both calldata flags off", () => {
         const { eip7702Auth } = op7702
@@ -285,6 +398,15 @@ describe("getLocalBundleGasLimit", () => {
                 aa95GasFloor: 100_000n
             })
         ).toBe(147_000n)
+        // 105% of 100,000 + 40,000 + 97,920.
+        expect(
+            getLocalBundleGasLimit({
+                config: eip8037,
+                userOps: [{ ...unencodable, maxFeePerGas: 1n }],
+                beneficiary,
+                aa95GasFloor: 100_000n
+            })
+        ).toBe(249_816n)
     })
 })
 
@@ -317,6 +439,26 @@ describe("the entry check uses getLocalBundleGasLimit", () => {
         await expect(send(off, userOp)).rejects.toThrow(
             `userOperation exceeds the per-transaction gas cap for this chain (cap: 16777216, required: ~${limit})`
         )
+    })
+
+    it("counts the refund reserve, like the submitted limit", async () => {
+        const userOp = { ...op, callGasLimit: 20_000_000n }
+        const limit = scaleBigIntByPercent(
+            calculateAA95GasFloor({ userOps: [userOp], beneficiary }) + 97_920n,
+            105n
+        )
+
+        await expect(send(eip8037, userOp)).rejects.toThrow(
+            `userOperation exceeds the per-transaction gas cap for this chain (cap: 16777216, required: ~${limit})`
+        )
+        expect(
+            await getBundleGasLimit({
+                config: eip8037,
+                userOps: [userOp],
+                entryPoint: "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789",
+                executorAddress: beneficiary
+            })
+        ).toBe(limit)
     })
 
     // 260,612 bytes of handleOps calldata: 105% of 21,000 + 64 per byte.

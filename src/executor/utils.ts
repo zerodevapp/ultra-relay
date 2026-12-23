@@ -8,6 +8,7 @@ import {
 } from "@alto/types"
 import {
     type Logger,
+    hasPaymaster,
     isVersion06,
     isVersion07,
     maxBigInt,
@@ -26,6 +27,7 @@ import {
 import type { SignedAuthorizationList } from "viem"
 import type { AltoConfig } from "../createConfig"
 import { EIP2780_MAX_AUTH_GAS, getEip7702AuthAddress } from "../utils/eip7702"
+import { EIP8037_NEW_SLOT_STATE_GAS } from "../utils/eip8037"
 
 // Gas the bundle's EIP-7702 authorizations cost on top of running its userOps.
 // This is the bundle's worst case; the quote has a function of the same name for
@@ -45,6 +47,31 @@ export const getEip7702AuthGas = ({
     const perAuthGas = config.supportsEip2780 ? EIP2780_MAX_AUTH_GAS : 40_000n
 
     return BigInt(authCount) * perAuthGas
+}
+
+// Gas for the EntryPoint's refunds of unused prefund. Under EIP-8037 a refund
+// into an empty deposit creates the slot, after the userOp's gas cost is fixed.
+// We do not read the deposits, so this is the bundle's worst case. A paymaster's
+// deposit already exists, and without a maxFeePerGas there is no prefund.
+// diverges from upstream #782: upstream bills this gas but does not reserve it,
+// so a userOp with tight gas limits runs out of gas on every attempt, see
+// ADR 0009
+export const getRefundReserveGas = ({
+    config,
+    userOps
+}: {
+    config: AltoConfig
+    userOps: UserOperation[]
+}): bigint => {
+    if (!config.supportsEip8037) {
+        return 0n
+    }
+
+    const refundCount = userOps.filter(
+        (userOp) => userOp.maxFeePerGas > 0n && !hasPaymaster(userOp)
+    ).length
+
+    return BigInt(refundCount) * EIP8037_NEW_SLOT_STATE_GAS
 }
 
 // EIP-7623 / EIP-7976: the least gas the chain charges for this handleOps
@@ -100,7 +127,8 @@ export const getLocalBundleGasLimit = ({
 }): bigint => {
     const executionGas =
         (aa95GasFloor ?? calculateAA95GasFloor({ userOps, beneficiary })) +
-        getEip7702AuthGas({ config, userOps })
+        getEip7702AuthGas({ config, userOps }) +
+        getRefundReserveGas({ config, userOps })
 
     // Add 5% safety margin to local estimates.
     // diverges from upstream #725: upstream scales by executorGasMultiplier

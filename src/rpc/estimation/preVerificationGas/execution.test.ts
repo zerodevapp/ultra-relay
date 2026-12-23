@@ -36,6 +36,7 @@ const off = {
 const eip7976 = { ...off, supportsEip7976: true } as AltoConfig
 
 const sender: Address = "0x1111111111111111111111111111111111111111"
+const entryPoint: Address = "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789"
 
 // 20,000 zero bytes of callData and almost no execution gas, so the calldata
 // floor sets the quote.
@@ -61,7 +62,7 @@ const quote = ({
     config: AltoConfig
     userOp?: UserOperation
     supportsEip7623?: boolean
-}) => calcExecutionPvgComponent({ userOp, supportsEip7623, config })
+}) => calcExecutionPvgComponent({ userOp, entryPoint, supportsEip7623, config })
 
 describe("calcExecutionPvgComponent with EIP-7976", () => {
     const encoded = encodeUserOp(bigOp)
@@ -121,25 +122,37 @@ const withAuth = (address: Address = delegate): UserOperation => ({
     }
 })
 
-type AccountState = { code?: Hex; nonce?: number; balance?: bigint }
+type AccountState = {
+    code?: Hex
+    nonce?: number
+    balance?: bigint
+    deposit?: bigint
+}
 
 const makePublicClient = ({
     code,
     nonce = 0,
-    balance = 0n
+    balance = 0n,
+    deposit = 0n
 }: AccountState = {}) => ({
     getCode: vi.fn(async (_args: { address: Address }) => code),
     getTransactionCount: vi.fn(async (_args: { address: Address }) => nonce),
-    getBalance: vi.fn(async (_args: { address: Address }) => balance)
+    getBalance: vi.fn(async (_args: { address: Address }) => balance),
+    readContract: vi.fn(
+        async (_args: {
+            address: Address
+            functionName: string
+            args: Address[]
+        }) => deposit
+    )
 })
 
 type MockPublicClient = ReturnType<typeof makePublicClient>
 
 const withClient = (
     publicClient: MockPublicClient,
-    supportsEip2780 = true
-): AltoConfig =>
-    ({ ...off, supportsEip2780, publicClient }) as unknown as AltoConfig
+    flags: Partial<AltoConfig> = { supportsEip2780: true }
+): AltoConfig => ({ ...off, ...flags, publicClient }) as unknown as AltoConfig
 
 const expectNoStateReads = (publicClient: MockPublicClient) => {
     for (const read of Object.values(publicClient)) {
@@ -204,9 +217,11 @@ describe("calcExecutionPvgComponent with EIP-2780", () => {
             expect(
                 authorized - (await quote({ config, userOp: plainOp }))
             ).toBe(gas)
-            for (const read of Object.values(publicClient)) {
+            const { readContract, ...accountReads } = publicClient
+            for (const read of Object.values(accountReads)) {
                 expect(read.mock.calls).toEqual([[{ address: sender }]])
             }
+            expect(readContract).not.toHaveBeenCalled()
         }
     )
 
@@ -232,7 +247,7 @@ describe("calcExecutionPvgComponent with EIP-2780", () => {
 
     test("adds 25,000 gas and reads no state with the flag off", async () => {
         const publicClient = makePublicClient()
-        const config = withClient(publicClient, false)
+        const config = withClient(publicClient, {})
 
         const authorized = await quote({ config, userOp: withAuth() })
 
@@ -252,17 +267,145 @@ describe("calcExecutionPvgComponent with EIP-2780", () => {
     })
 })
 
+const userOp07: UserOperation = {
+    sender,
+    nonce: 1n,
+    factory: null,
+    factoryData: null,
+    callData: "0xb61d27f6",
+    callGasLimit: 10_000n,
+    verificationGasLimit: 10_000n,
+    preVerificationGas: 60_000n,
+    maxFeePerGas: 1_000_000_000n,
+    maxPriorityFeePerGas: 1_000_000_000n,
+    paymaster: null,
+    paymasterVerificationGasLimit: null,
+    paymasterPostOpGasLimit: null,
+    paymasterData: null,
+    signature: "0x"
+}
+
+describe("calcExecutionPvgComponent with EIP-8037", () => {
+    const flags = { supportsEip8037: true }
+    const paymaster: Address = "0x3333333333333333333333333333333333333333"
+
+    // What the flag adds to the quote.
+    const refundGas = async (
+        publicClient: MockPublicClient,
+        userOp: UserOperation
+    ) =>
+        (await quote({ config: withClient(publicClient, flags), userOp })) -
+        (await quote({ config: off, userOp }))
+
+    test.each([
+        { version: "0.6", userOp: plainOp },
+        { version: "0.7", userOp: userOp07 }
+    ])(
+        "adds 97,920 gas when the sender's deposit is empty on $version",
+        async ({ userOp }) => {
+            const publicClient = makePublicClient()
+            const { readContract, ...accountReads } = publicClient
+
+            expect(await refundGas(publicClient, userOp)).toBe(97_920n)
+            expect(readContract).toHaveBeenCalledOnce()
+            expect(readContract.mock.calls[0][0]).toMatchObject({
+                address: entryPoint,
+                functionName: "balanceOf",
+                args: [sender]
+            })
+            for (const read of Object.values(accountReads)) {
+                expect(read).not.toHaveBeenCalled()
+            }
+        }
+    )
+
+    test("adds nothing when the sender has a deposit", async () => {
+        const publicClient = makePublicClient({ deposit: 1n })
+
+        expect(await refundGas(publicClient, plainOp)).toBe(0n)
+        expect(publicClient.readContract).toHaveBeenCalledOnce()
+    })
+
+    test.each([
+        {
+            version: "0.6",
+            userOp: { ...plainOp, paymasterAndData: paymaster }
+        },
+        {
+            version: "0.7",
+            userOp: {
+                ...userOp07,
+                paymaster,
+                paymasterVerificationGasLimit: 50_000n,
+                paymasterPostOpGasLimit: 0n,
+                paymasterData: "0x"
+            }
+        }
+    ] as { version: string; userOp: UserOperation }[])(
+        "adds nothing and reads no state with a paymaster on $version",
+        async ({ userOp }) => {
+            const publicClient = makePublicClient()
+
+            expect(await refundGas(publicClient, userOp)).toBe(0n)
+            expectNoStateReads(publicClient)
+        }
+    )
+
+    test("adds nothing and reads no state with the flag off", async () => {
+        const publicClient = makePublicClient()
+
+        expect(
+            await quote({
+                config: withClient(publicClient, {}),
+                userOp: plainOp
+            })
+        ).toBe(await quote({ config: off, userOp: plainOp }))
+        expectNoStateReads(publicClient)
+    })
+
+    test("adds to the authorization gas", async () => {
+        const config = withClient(makePublicClient(), {
+            ...flags,
+            supportsEip2780: true
+        })
+
+        expect(
+            (await quote({ config, userOp: withAuth() })) -
+                (await quote({ config: off, userOp: plainOp }))
+        ).toBe(235_606n + 97_920n)
+    })
+
+    // The refund is execution gas too, so this is the quote of bigOp without it.
+    test("adds nothing when the calldata floor wins", async () => {
+        const config = withClient(makePublicClient(), {
+            ...flags,
+            supportsEip7976: true
+        })
+
+        expect(await quote({ config })).toBe(1_335_864n)
+    })
+
+    test("fails when the deposit read fails", async () => {
+        const publicClient = makePublicClient()
+        publicClient.readContract.mockRejectedValue(new Error("node is down"))
+
+        await expect(
+            quote({ config: withClient(publicClient, flags), userOp: plainOp })
+        ).rejects.toThrow("node is down")
+    })
+})
+
 // Both methods add the quote to another number. If eth_sendUserOperation did not
 // await it, the comparison with preVerificationGas would always be false, and
 // any preVerificationGas would pass.
-describe("the RPC methods charge the EIP-2780 authorization", () => {
-    const entryPoint: Address = "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789"
+describe("the RPC methods charge the authorization and the refund", () => {
+    const flags = { supportsEip2780: true, supportsEip8037: true }
     const pass = async () => [true, ""]
 
     const makeRpcHandler = (publicClient: MockPublicClient) =>
         ({
             config: {
-                ...withClient(publicClient),
+                ...withClient(publicClient, flags),
                 chainId: 10,
                 chainType: "default",
                 simulationCallGasLimit: 1_000_000n,
@@ -317,9 +460,10 @@ describe("the RPC methods charge the EIP-2780 authorization", () => {
     test("eth_sendUserOperation rejects one gas below the quote", async () => {
         const publicClient = makePublicClient()
         const required = await quote({
-            config: withClient(publicClient),
+            config: withClient(publicClient, flags),
             userOp: withAuth()
         })
+        publicClient.readContract.mockClear()
         const sendWith = (preVerificationGas: bigint) =>
             send({
                 publicClient,
@@ -332,6 +476,10 @@ describe("the RPC methods charge the EIP-2780 authorization", () => {
         await expect(sendWith(required)).resolves.toMatchObject({
             result: "added"
         })
+        for (const [args] of publicClient.readContract.mock.calls) {
+            expect(args).toMatchObject({ address: entryPoint, args: [sender] })
+        }
+        expect(publicClient.readContract).toHaveBeenCalledTimes(2)
     })
 
     test.each([
@@ -354,19 +502,25 @@ describe("the RPC methods charge the EIP-2780 authorization", () => {
         }
     )
 
-    test("eth_estimateUserOperationGas quotes it", async () => {
-        const estimate = async (userOp: UserOperation) => {
+    test("eth_estimateUserOperationGas quotes both", async () => {
+        const estimate = async (userOp: UserOperation, deposit = 0n) => {
+            const publicClient = makePublicClient({ deposit })
             const result = await ethEstimateUserOperationGasHandler.handler({
-                rpcHandler: makeRpcHandler(makePublicClient()),
+                rpcHandler: makeRpcHandler(publicClient),
                 params: [userOp, entryPoint],
                 apiVersion: "v2"
+            })
+            expect(publicClient.readContract.mock.calls[0][0]).toMatchObject({
+                address: entryPoint,
+                args: [sender]
             })
             return result.preVerificationGas
         }
 
-        expect((await estimate(withAuth())) - (await estimate(plainOp))).toBe(
-            235_606n
-        )
+        const plain = await estimate(plainOp)
+
+        expect((await estimate(withAuth())) - plain).toBe(235_606n)
+        expect(plain - (await estimate(plainOp, 1n))).toBe(97_920n)
     })
 })
 
@@ -379,7 +533,7 @@ describe("calcL2PvgComponent on Abstract", () => {
                 publicClient: { chain: { id: 2741 } }
             } as unknown as AltoConfig,
             userOp,
-            entryPoint: "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789",
+            entryPoint,
             gasPriceManager: {
                 getBaseFee: async () => 1_000_000_000n,
                 abstractManager: {
@@ -398,5 +552,7 @@ describe("calcL2PvgComponent on Abstract", () => {
         expect(await l2Component(eip2780, withAuth())).toBe(
             await l2Component(off, withAuth())
         )
+        const eip8037 = { ...off, supportsEip8037: true } as AltoConfig
+        expect(await l2Component(eip8037)).toBe(await l2Component(off))
     })
 })

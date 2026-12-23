@@ -20,6 +20,7 @@ import {
     dropNullPaymasterSignature,
     getRequiredPrefund,
     getUserOpHash,
+    hasPaymaster,
     splitPaymasterSignature09,
     toPackedUserOp,
     toUnpackedUserOp,
@@ -130,6 +131,31 @@ describe("getRequiredPrefund", () => {
 
         expect(maxPossibleRefund).toBe(3_500_000n)
         expect(minBigInt(balanceChange, maxPossibleRefund)).toBe(3_500_000n)
+    })
+})
+
+describe("hasPaymaster", () => {
+    const paymaster = "0x0000000000000000000000000000000000000002"
+
+    it.each([
+        { paymasterAndData: "0x", expected: false },
+        { paymasterAndData: paymaster, expected: true }
+    ])(
+        "is $expected for v0.6 paymasterAndData $paymasterAndData",
+        ({ paymasterAndData, expected }) => {
+            expect(hasPaymaster({ ...v06Base, paymasterAndData })).toBe(
+                expected
+            )
+        }
+    )
+
+    it.each([
+        { value: undefined, expected: false },
+        { value: null, expected: false },
+        { value: "0x", expected: false },
+        { value: paymaster, expected: true }
+    ])("is $expected for v0.7 paymaster $value", ({ value, expected }) => {
+        expect(hasPaymaster({ ...v07Base, paymaster: value })).toBe(expected)
     })
 })
 

@@ -35,6 +35,7 @@ const config = {
 
 const address: Address = "0x1111111111111111111111111111111111111111"
 const paymaster: Address = "0x2222222222222222222222222222222222222222"
+const entryPoint: Address = "0x0000000071727De22E5E9d8BAf0edAc6f37da032"
 const word = pad("0xabcdef", { size: 32 })
 const signature = pad("0x1b", { size: 65 })
 const eip7702Auth = {
@@ -130,11 +131,13 @@ const quote = async (
 ) => ({
     standard: await calcExecutionPvgComponent({
         userOp,
+        entryPoint,
         supportsEip7623: false,
         config: altoConfig
     }),
     eip7623: await calcExecutionPvgComponent({
         userOp,
+        entryPoint,
         supportsEip7623: true,
         config: altoConfig
     })
@@ -418,7 +421,7 @@ describe("calcL2PvgComponent", () => {
                         publicClient: { chain: { id: 10 } }
                     } as unknown as AltoConfig,
                     userOp,
-                    entryPoint: "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+                    entryPoint,
                     gasPriceManager,
                     validate: true
                 })

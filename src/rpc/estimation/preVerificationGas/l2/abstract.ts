@@ -79,8 +79,14 @@ export async function calcAbstractPvg(
     // and the formula below multiplies this by eight.
     const staticFee = await calcExecutionPvgComponent({
         userOp: op,
+        entryPoint,
         supportsEip7623: false,
-        config: { ...config, supportsEip7976: false, supportsEip2780: false }
+        config: {
+            ...config,
+            supportsEip7976: false,
+            supportsEip2780: false,
+            supportsEip8037: false
+        }
     })
 
     // Calculate interpreter premium (execution overhead for zkSync VM)
