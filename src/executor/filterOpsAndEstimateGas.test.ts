@@ -106,6 +106,7 @@ const makeConfig = (
         rpcGasEstimate,
         supportsEip7623: false,
         supportsEip7976,
+        supportsEip2780: false,
         transactionGasStipend: 21_000n,
         calldataZeroByteGas: 4n,
         calldataNonZeroByteGas: 16n,

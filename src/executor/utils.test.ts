@@ -12,6 +12,7 @@ import {
     getAuthorizationList,
     getAuthorizationListFromUserOps,
     getCalldataFloorGas,
+    getEip7702AuthGas,
     getLocalBundleGasLimit
 } from "./utils"
 
@@ -23,6 +24,7 @@ vi.hoisted(() => {
 
 const senderA: Address = "0x00000000000000000000000000000000000000a1"
 const senderB: Address = "0x00000000000000000000000000000000000000b2"
+const senderC: Address = "0x00000000000000000000000000000000000000c3"
 
 const makeUserOpInfo = ({
     sender,
@@ -75,6 +77,7 @@ const beneficiary: Address = "0x2222222222222222222222222222222222222222"
 const off = {
     supportsEip7623: false,
     supportsEip7976: false,
+    supportsEip2780: false,
     transactionGasStipend: 21_000n,
     calldataZeroByteGas: 4n,
     calldataNonZeroByteGas: 16n,
@@ -85,6 +88,7 @@ const off = {
 } as unknown as AltoConfig
 const eip7623 = { ...off, supportsEip7623: true } as AltoConfig
 const eip7976 = { ...off, supportsEip7976: true } as AltoConfig
+const eip2780 = { ...off, supportsEip2780: true } as AltoConfig
 const both = { ...eip7623, supportsEip7976: true } as AltoConfig
 
 const op: UserOperation = {
@@ -123,6 +127,34 @@ const makeCalldataHeavyOp = (zeroBytes: number): UserOperation => ({
     signature: "0x"
 })
 const bigOp = makeCalldataHeavyOp(20_000)
+
+describe("getEip7702AuthGas", () => {
+    const userOps = [
+        { ...op7702, sender: senderA },
+        { ...op7702, sender: senderA, nonce: 2n },
+        { ...op7702, sender: senderB },
+        { ...op, sender: senderC }
+    ]
+
+    it("counts one authorization per sender", () => {
+        expect(getEip7702AuthGas({ config: off, userOps })).toBe(80_000n)
+        // 2 x 235,606
+        expect(getEip7702AuthGas({ config: eip2780, userOps })).toBe(471_212n)
+    })
+
+    it("matches the number of authorizations sent on chain", () => {
+        const authorizations = getAuthorizationListFromUserOps(userOps) ?? []
+
+        expect(authorizations).toHaveLength(2)
+        expect(getEip7702AuthGas({ config: eip2780, userOps })).toBe(
+            BigInt(authorizations.length) * 235_606n
+        )
+    })
+
+    it("is zero without authorizations", () => {
+        expect(getEip7702AuthGas({ config: eip2780, userOps: [op] })).toBe(0n)
+    })
+})
 
 describe("getCalldataFloorGas", () => {
     const calldataFloor = (config: AltoConfig, userOps = [op]) =>
@@ -221,6 +253,19 @@ describe("getLocalBundleGasLimit", () => {
         expect(getLocalBundleGasLimit({ config: eip7976, ...args })).toBe(
             getLocalBundleGasLimit({ config: off, ...args })
         )
+    })
+
+    // The chain charges max(execution with the authorization, calldata floor).
+    it("adds nothing for an authorization when the calldata floor wins", () => {
+        const { eip7702Auth } = op7702
+
+        expect(
+            getLocalBundleGasLimit({
+                config: { ...eip7976, supportsEip2780: true },
+                userOps: [{ ...bigOp, eip7702Auth }],
+                beneficiary
+            })
+        ).toBe(1_407_176n)
     })
 
     // Packing calls this for every candidate userOp and already has the sum.

@@ -18,6 +18,7 @@ vi.hoisted(() => {
 
 const config = {
     supportsEip7976: false,
+    supportsEip2780: false,
     transactionGasStipend: 21000n,
     calldataZeroByteGas: 4n,
     calldataNonZeroByteGas: 16n,
@@ -122,13 +123,16 @@ const versions = [
     }
 ]
 
-const quote = (userOp: UserOperation, altoConfig: AltoConfig = config) => ({
-    standard: calcExecutionPvgComponent({
+const quote = async (
+    userOp: UserOperation,
+    altoConfig: AltoConfig = config
+) => ({
+    standard: await calcExecutionPvgComponent({
         userOp,
         supportsEip7623: false,
         config: altoConfig
     }),
-    eip7623: calcExecutionPvgComponent({
+    eip7623: await calcExecutionPvgComponent({
         userOp,
         supportsEip7623: true,
         config: altoConfig
@@ -183,21 +187,23 @@ const gasPriceManager = {
 } as unknown as GasPriceManager
 
 describe("calcExecutionPvgComponent", () => {
-    test("every EntryPoint shape", () => {
+    test("every EntryPoint shape", async () => {
         const results = Object.fromEntries(
-            versions.flatMap(({ version, userOp, withPaymaster }) =>
-                Object.entries({
-                    plain: userOp,
-                    eip7702Auth: { ...userOp, eip7702Auth },
-                    paymaster: withPaymaster,
-                    executeUserOp: {
-                        ...userOp,
-                        callData: executeUserOpCallData
-                    }
-                }).map(([name, op]) => [
-                    `${version} ${name}`,
-                    quote(op as UserOperation)
-                ])
+            await Promise.all(
+                versions.flatMap(({ version, userOp, withPaymaster }) =>
+                    Object.entries({
+                        plain: userOp,
+                        eip7702Auth: { ...userOp, eip7702Auth },
+                        paymaster: withPaymaster,
+                        executeUserOp: {
+                            ...userOp,
+                            callData: executeUserOpCallData
+                        }
+                    }).map(async ([name, op]) => [
+                        `${version} ${name}`,
+                        await quote(op as UserOperation)
+                    ])
+                )
             )
         )
 
@@ -271,8 +277,8 @@ describe("calcExecutionPvgComponent", () => {
         `)
     })
 
-    test("calldata floor sets the quote", () => {
-        expect(quote(calldataHeavyUserOp)).toMatchInlineSnapshot(`
+    test("calldata floor sets the quote", async () => {
+        expect(await quote(calldataHeavyUserOp)).toMatchInlineSnapshot(`
           {
             "eip7623": 231260n,
             "standard": 150554n,
@@ -280,9 +286,9 @@ describe("calcExecutionPvgComponent", () => {
         `)
     })
 
-    test("calldata floor deducts the used gas of a 0.6 userOp", () => {
+    test("calldata floor deducts the used gas of a 0.6 userOp", async () => {
         expect(
-            quote(
+            await quote(
                 { ...userOp06, ...calldataHeavyFields } as UserOperation,
                 multiplierConfig
             )
@@ -294,9 +300,9 @@ describe("calcExecutionPvgComponent", () => {
         `)
     })
 
-    test("calldata floor deducts the used gas of a 0.7 userOp", () => {
+    test("calldata floor deducts the used gas of a 0.7 userOp", async () => {
         expect(
-            quote(
+            await quote(
                 {
                     ...userOp07,
                     ...paymasterFields,
@@ -312,9 +318,9 @@ describe("calcExecutionPvgComponent", () => {
         `)
     })
 
-    test("authorization and paymaster together", () => {
+    test("authorization and paymaster together", async () => {
         expect(
-            quote({
+            await quote({
                 ...userOp07,
                 ...paymasterFields,
                 eip7702Auth
@@ -329,13 +335,13 @@ describe("calcExecutionPvgComponent", () => {
 
     // Upstream #669 prices ordinary calldata from the tokens-per-byte setting.
     // calldataNonZeroByteGas is stored but read nowhere.
-    test("tokens per non-zero byte changes the quote", () => {
-        const result = quote(userOp07, {
+    test("tokens per non-zero byte changes the quote", async () => {
+        const result = await quote(userOp07, {
             ...config,
             eip7623TokensPerNonzeroByte: 3n
         })
 
-        expect(result).not.toEqual(quote(userOp07))
+        expect(result).not.toEqual(await quote(userOp07))
         expect(result).toMatchInlineSnapshot(`
           {
             "eip7623": 64664n,
@@ -344,13 +350,13 @@ describe("calcExecutionPvgComponent", () => {
         `)
     })
 
-    test("transaction gas stipend changes the quote", () => {
-        const result = quote(userOp07, {
+    test("transaction gas stipend changes the quote", async () => {
+        const result = await quote(userOp07, {
             ...config,
             transactionGasStipend: 12_000n
         })
 
-        expect(result).not.toEqual(quote(userOp07))
+        expect(result).not.toEqual(await quote(userOp07))
         expect(result).toMatchInlineSnapshot(`
           {
             "eip7623": 56484n,
@@ -359,10 +365,13 @@ describe("calcExecutionPvgComponent", () => {
         `)
     })
 
-    test("zero byte gas changes the quote", () => {
-        const result = quote(userOp07, { ...config, calldataZeroByteGas: 5n })
+    test("zero byte gas changes the quote", async () => {
+        const result = await quote(userOp07, {
+            ...config,
+            calldataZeroByteGas: 5n
+        })
 
-        expect(result).not.toEqual(quote(userOp07))
+        expect(result).not.toEqual(await quote(userOp07))
         expect(result).toMatchInlineSnapshot(`
           {
             "eip7623": 66771n,
@@ -371,13 +380,13 @@ describe("calcExecutionPvgComponent", () => {
         `)
     })
 
-    test("floor per token gas changes a calldata floor quote", () => {
-        const result = quote(calldataHeavyUserOp, {
+    test("floor per token gas changes a calldata floor quote", async () => {
+        const result = await quote(calldataHeavyUserOp, {
             ...config,
             eip7623FloorPerTokenGas: 12n
         })
 
-        expect(result).not.toEqual(quote(calldataHeavyUserOp))
+        expect(result).not.toEqual(await quote(calldataHeavyUserOp))
         expect(result).toMatchInlineSnapshot(`
           {
             "eip7623": 273512n,

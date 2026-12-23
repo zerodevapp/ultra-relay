@@ -30,8 +30,10 @@ import {
 } from "vitest"
 import type { AltoConfig } from "../createConfig"
 import { bundleByteThreshold, getBundleCaps } from "../executor/bundleCaps"
-import { calculateAA95GasFloor } from "../executor/utils"
+import { calculateAA95GasFloor, getBundleGasLimit } from "../executor/utils"
 import { getSerializedHandleOpsTx } from "../rpc/estimation/preVerificationGas"
+import { addToMempoolIfValid } from "../rpc/methods/eth_sendUserOperation"
+import type { RpcHandler } from "../rpc/rpcHandler"
 import {
     INFRASTRUCTURE_FAILURE_REASONS,
     MAX_RESUBMITS_REASON,
@@ -172,6 +174,7 @@ const makeConfig = (overrides: Record<string, unknown> = {}) =>
         utilityPrivateKey: { address: BENEFICIARY },
         supportsEip7623: false,
         supportsEip7976: false,
+        supportsEip2780: false,
         transactionGasStipend: 21_000n,
         calldataZeroByteGas: 4n,
         calldataNonZeroByteGas: 16n,
@@ -1959,6 +1962,123 @@ describe("Mempool.getBundles", () => {
                 byteThreshold: 106_167
             })
         })
+
+        // 105% of 26,952,048 (the four userOps) + 235,606 is 28,547,036.
+        it.each([
+            { maxGasPerBundle: 28_547_035n, expected: [[1, 2, 3], [4]] },
+            { maxGasPerBundle: 28_547_036n, expected: [[1, 2, 3, 4]] }
+        ])(
+            "reserves 235,606 gas for the authorization under EIP-2780 at ceiling $maxGasPerBundle",
+            async ({ maxGasPerBundle, expected }) => {
+                const { mempool } = await harnessSeededWith(
+                    [
+                        ...[1, 2, 3].map((id) => makeUserOpInfoV06(id)),
+                        makeUserOpInfoV06(4, { eip7702Auth })
+                    ],
+                    makeConfig({ maxGasPerBundle, supportsEip2780: true })
+                )
+
+                const bundles = await mempool.getBundles()
+
+                expect(bundleIds(bundles)).toEqual(expected)
+            }
+        )
+
+        // Only one authorization per sender goes on chain.
+        it.each([
+            { supportsEip2780: false, authGas: 40_000n },
+            { supportsEip2780: true, authGas: 235_606n }
+        ])(
+            "packs two 7702 userOps from one sender as one authorization of $authGas gas",
+            async ({ supportsEip2780, authGas }) => {
+                const sameSenderOps = () =>
+                    [1, 2].map((id) =>
+                        makeUserOpInfoV06(id, {
+                            sender: senderOf(1),
+                            nonce: BigInt(id - 1),
+                            eip7702Auth
+                        })
+                    )
+                const ceiling = scaleBigIntByPercent(
+                    calculateAA95GasFloor({
+                        userOps: sameSenderOps().map(({ userOp }) => userOp),
+                        beneficiary: BENEFICIARY
+                    }) + authGas,
+                    105n
+                )
+                const pack = async (maxGasPerBundle: bigint) => {
+                    const { mempool } = await harnessSeededWith(
+                        sameSenderOps(),
+                        makeConfig({ maxGasPerBundle, supportsEip2780 })
+                    )
+                    return bundleIds(await mempool.getBundles())
+                }
+
+                expect(await pack(ceiling)).toEqual([[1, 2]])
+                expect(await pack(ceiling - 1n)).toEqual([[1]])
+            }
+        )
+
+        // ADR 0001: the caps only work if packing and the entry check predict
+        // the gas limit we submit.
+        it.each([
+            { name: "every flag off", flags: {} },
+            { name: "EIP-2780", flags: { supportsEip2780: true } }
+        ])(
+            "the entry check, packing and the submitted limit agree with $name",
+            async ({ flags }) => {
+                // Over Arbitrum's 32M gas cap, so the entry check and packing
+                // both report the number they compare with it.
+                const userOpInfo = makeUserOpInfoV06(1, {
+                    callGasLimit: 40_000_000n,
+                    eip7702Auth
+                })
+                const { userOp } = userOpInfo
+                const config = makeConfig({
+                    ...flags,
+                    utilityWalletAddress: BENEFICIARY
+                })
+
+                const submitted = await getBundleGasLimit({
+                    config,
+                    userOps: [userOp],
+                    entryPoint: ENTRY_POINT_V06,
+                    executorAddress: BENEFICIARY
+                })
+
+                await expect(
+                    addToMempoolIfValid({
+                        rpcHandler: {
+                            config,
+                            logger: silentLogger,
+                            ensureEntryPointIsSupported: vi.fn(),
+                            validateUserOpFields: () => [true, ""],
+                            eventManager: { emitFailedValidation: vi.fn() }
+                        } as unknown as RpcHandler,
+                        userOp,
+                        entryPoint: ENTRY_POINT_V06,
+                        apiVersion: "v2"
+                    })
+                ).rejects.toThrow(`required: ~${submitted})`)
+
+                const { mempool } = await harnessSeededWith(
+                    [userOpInfo],
+                    config
+                )
+                // Zero makes packing report a userOp that is alone in its
+                // bundle.
+                await mempool.process({
+                    entryPoint: ENTRY_POINT_V06,
+                    maxGasLimit: 27_000_000n,
+                    minOpsPerBundle: 0,
+                    maxBundleCount: undefined
+                })
+
+                expect(
+                    debugMock.mock.calls.find(isCapEvent)?.[0]
+                ).toMatchObject({ projectedGas: submitted.toString() })
+            }
+        )
 
         // 20,000 zero bytes of callData and almost no execution gas, so the
         // calldata floor decides the bundle's gas limit.

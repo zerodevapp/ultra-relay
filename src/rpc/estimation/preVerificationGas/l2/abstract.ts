@@ -77,10 +77,10 @@ export async function calcAbstractPvg(
     // Calculate base execution gas (staticFee in original implementation).
     // Every Glamsterdam flag is off: Abstract does not price gas like Ethereum,
     // and the formula below multiplies this by eight.
-    const staticFee = calcExecutionPvgComponent({
+    const staticFee = await calcExecutionPvgComponent({
         userOp: op,
         supportsEip7623: false,
-        config: { ...config, supportsEip7976: false }
+        config: { ...config, supportsEip7976: false, supportsEip2780: false }
     })
 
     // Calculate interpreter premium (execution overhead for zkSync VM)

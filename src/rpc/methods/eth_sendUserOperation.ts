@@ -37,7 +37,7 @@ const validatePvg = async (
         return [true, ""]
     }
 
-    const executionGasComponent = calcExecutionPvgComponent({
+    const executionGasComponent = await calcExecutionPvgComponent({
         userOp,
         supportsEip7623: rpcHandler.config.supportsEip7623,
         config: rpcHandler.config
