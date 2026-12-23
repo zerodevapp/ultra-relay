@@ -170,6 +170,15 @@ const makeConfig = (overrides: Record<string, unknown> = {}) =>
         mempoolMaxParallelOps: 10,
         mempoolMaxQueuedOps: 10,
         utilityPrivateKey: { address: BENEFICIARY },
+        supportsEip7623: false,
+        supportsEip7976: false,
+        transactionGasStipend: 21_000n,
+        calldataZeroByteGas: 4n,
+        calldataNonZeroByteGas: 16n,
+        eip7623FloorPerTokenGas: 10n,
+        eip7623TokensPerNonzeroByte: 4n,
+        eip7976FloorPerTokenGas: 16n,
+        eip7976FloorPerByteGas: 64n,
         publicClient: {},
         getLogger: () => silentLogger,
         ...overrides
@@ -1949,6 +1958,73 @@ describe("Mempool.getBundles", () => {
                 ),
                 byteThreshold: 106_167
             })
+        })
+
+        // 20,000 zero bytes of callData and almost no execution gas, so the
+        // calldata floor decides the bundle's gas limit.
+        const bigOps = () =>
+            [1, 2].map((id) =>
+                makeUserOpInfoV06(id, {
+                    callData: toHex(new Uint8Array(20_000)),
+                    callGasLimit: 10_000n,
+                    verificationGasLimit: 10_000n
+                })
+            )
+
+        it("splits two userOps when their calldata floor exceeds the ceiling", async () => {
+            const { mempool, store } = await harnessSeededWith(
+                bigOps(),
+                makeConfig({
+                    maxGasPerBundle: 2_000_000n,
+                    supportsEip7976: true
+                })
+            )
+
+            const bundles = await mempool.getBundles()
+
+            expect(bundleIds(bundles)).toEqual([[1], [2]])
+            expect(await outstandingIds(store, ENTRY_POINT_V06)).toEqual([])
+            // The gas limit the executor would submit for both userOps.
+            expect(debugMock.mock.calls.find(isCapEvent)?.[0]).toMatchObject({
+                reason: "Bundle gas limit exceeded",
+                projectedGas: "2785582"
+            })
+        })
+
+        it("keeps the same two userOps together with the calldata flags off", async () => {
+            const { mempool } = await harnessSeededWith(
+                bigOps(),
+                makeConfig({ maxGasPerBundle: 2_000_000n })
+            )
+
+            const bundles = await mempool.getBundles()
+
+            expect(bundleIds(bundles)).toEqual([[1, 2]])
+        })
+
+        // Without the sum, every candidate would encode the whole bundle again.
+        it("passes its running AA95 sum to the gas projection", async () => {
+            const getLocalBundleGasLimit = vi.spyOn(
+                await import("../executor/utils"),
+                "getLocalBundleGasLimit"
+            )
+            const { mempool } = await harnessSeededWith(fourGasOps())
+
+            await mempool.getBundles()
+
+            const calls = getLocalBundleGasLimit.mock.calls.map(
+                ([args]) => args
+            )
+            getLocalBundleGasLimit.mockRestore()
+
+            expect(calls.map(({ userOps }) => userOps.length)).toEqual([
+                1, 2, 3, 4, 1
+            ])
+            for (const { userOps, aa95GasFloor } of calls) {
+                expect(aa95GasFloor).toBe(
+                    calculateAA95GasFloor({ userOps, beneficiary: BENEFICIARY })
+                )
+            }
         })
     })
 

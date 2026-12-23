@@ -74,11 +74,13 @@ export async function calcAbstractPvg(
     // Calculate bootloader memory copy cost
     const memoryGas = bytes * MEMORY_GAS_PER_BYTE
 
-    // Calculate base execution gas (staticFee in original implementation)
+    // Calculate base execution gas (staticFee in original implementation).
+    // Every Glamsterdam flag is off: Abstract does not price gas like Ethereum,
+    // and the formula below multiplies this by eight.
     const staticFee = calcExecutionPvgComponent({
         userOp: op,
         supportsEip7623: false,
-        config
+        config: { ...config, supportsEip7976: false }
     })
 
     // Calculate interpreter premium (execution overhead for zkSync VM)

@@ -17,11 +17,14 @@ vi.hoisted(() => {
 // were recorded after, because that code did not read the settings.
 
 const config = {
+    supportsEip7976: false,
     transactionGasStipend: 21000n,
     calldataZeroByteGas: 4n,
     calldataNonZeroByteGas: 16n,
     eip7623FloorPerTokenGas: 10n,
     eip7623TokensPerNonzeroByte: 4n,
+    eip7976FloorPerTokenGas: 16n,
+    eip7976FloorPerByteGas: 64n,
     v6CallGasLimitMultiplier: 100n,
     v6VerificationGasLimitMultiplier: 100n,
     v7CallGasLimitMultiplier: 100n,

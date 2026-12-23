@@ -1,7 +1,25 @@
-import type { UserOpInfo } from "@alto/types"
-import type { Address, Hex } from "viem"
-import { describe, expect, it } from "vitest"
-import { getAuthorizationList } from "./utils"
+import type { UserOpInfo, UserOperation } from "@alto/types"
+import { scaleBigIntByPercent } from "@alto/utils"
+import pino from "pino"
+import { type Address, type Hex, toBytes, toHex } from "viem"
+import { describe, expect, it, vi } from "vitest"
+import type { AltoConfig } from "../createConfig"
+import { addToMempoolIfValid } from "../rpc/methods/eth_sendUserOperation"
+import type { RpcHandler } from "../rpc/rpcHandler"
+import {
+    calculateAA95GasFloor,
+    encodeHandleOpsCalldata,
+    getAuthorizationList,
+    getAuthorizationListFromUserOps,
+    getCalldataFloorGas,
+    getLocalBundleGasLimit
+} from "./utils"
+
+// The RPC method reaches utils/logger, which builds a Logtail transport at
+// module load when BETTER_STACK_TOKEN is set.
+vi.hoisted(() => {
+    process.env.BETTER_STACK_TOKEN = ""
+})
 
 const senderA: Address = "0x00000000000000000000000000000000000000a1"
 const senderB: Address = "0x00000000000000000000000000000000000000b2"
@@ -45,5 +63,225 @@ describe("getAuthorizationList", () => {
         expect(list?.[0].address).toBe(delegate1)
         expect(list?.[0].nonce).toBe(1)
         expect(list?.[1].nonce).toBe(3)
+    })
+
+    it("is undefined when no userOp carries an authorization", () => {
+        expect(getAuthorizationListFromUserOps([op])).toBeUndefined()
+    })
+})
+
+const beneficiary: Address = "0x2222222222222222222222222222222222222222"
+
+const off = {
+    supportsEip7623: false,
+    supportsEip7976: false,
+    transactionGasStipend: 21_000n,
+    calldataZeroByteGas: 4n,
+    calldataNonZeroByteGas: 16n,
+    eip7623FloorPerTokenGas: 10n,
+    eip7623TokensPerNonzeroByte: 4n,
+    eip7976FloorPerTokenGas: 16n,
+    eip7976FloorPerByteGas: 64n
+} as unknown as AltoConfig
+const eip7623 = { ...off, supportsEip7623: true } as AltoConfig
+const eip7976 = { ...off, supportsEip7976: true } as AltoConfig
+const both = { ...eip7623, supportsEip7976: true } as AltoConfig
+
+const op: UserOperation = {
+    sender: senderA,
+    nonce: 1n,
+    initCode: "0x",
+    callData: `0xb61d27f6${"1100".repeat(100)}`,
+    callGasLimit: 200_000n,
+    verificationGasLimit: 150_000n,
+    preVerificationGas: 60_000n,
+    maxFeePerGas: 1_000_000_000n,
+    maxPriorityFeePerGas: 1_000_000_000n,
+    paymasterAndData: "0x",
+    signature: `0x${"1b".repeat(65)}`
+}
+
+const op7702: UserOperation = {
+    ...op,
+    sender: senderB,
+    eip7702Auth: {
+        address: beneficiary,
+        chainId: 1,
+        nonce: 0,
+        r: `0x${"01".repeat(32)}`,
+        s: `0x${"02".repeat(32)}`,
+        yParity: 0
+    }
+}
+
+// Almost no execution gas, so the calldata floor decides the limit.
+const makeCalldataHeavyOp = (zeroBytes: number): UserOperation => ({
+    ...op,
+    callData: toHex(new Uint8Array(zeroBytes)),
+    callGasLimit: 10_000n,
+    verificationGasLimit: 10_000n,
+    signature: "0x"
+})
+const bigOp = makeCalldataHeavyOp(20_000)
+
+describe("getCalldataFloorGas", () => {
+    const calldataFloor = (config: AltoConfig, userOps = [op]) =>
+        getCalldataFloorGas({ config, userOps, beneficiary })
+
+    const calldata = toBytes(
+        encodeHandleOpsCalldata({ userOps: [op], beneficiary })
+    )
+    const nonZeroBytes = BigInt(calldata.filter((byte) => byte !== 0).length)
+    const zeroBytes = BigInt(calldata.length) - nonZeroBytes
+
+    it("is zero with both calldata flags off", () => {
+        expect(calldataFloor(off)).toBe(0n)
+    })
+
+    it("charges 64 gas per byte under EIP-7976, zero bytes included", () => {
+        expect(calldataFloor(eip7976)).toBe(
+            21_000n + 64n * BigInt(calldata.length)
+        )
+    })
+
+    it("charges 10 gas per token under EIP-7623 alone", () => {
+        expect(calldataFloor(eip7623)).toBe(
+            21_000n + 10n * (zeroBytes + 4n * nonZeroBytes)
+        )
+    })
+
+    it("uses the EIP-7976 price when both are on", () => {
+        expect(calldataFloor(both)).toBe(calldataFloor(eip7976))
+    })
+
+    it("measures the whole bundle, not one userOp", () => {
+        const bundleCalldata = toBytes(
+            encodeHandleOpsCalldata({ userOps: [op, bigOp], beneficiary })
+        )
+
+        expect(calldataFloor(eip7976, [op, bigOp])).toBe(
+            21_000n + 64n * BigInt(bundleCalldata.length)
+        )
+    })
+})
+
+describe("getLocalBundleGasLimit", () => {
+    it("keeps today's limit when the flags are off", () => {
+        expect(
+            getLocalBundleGasLimit({
+                config: off,
+                userOps: [op, op7702],
+                beneficiary
+            })
+        ).toBe(
+            scaleBigIntByPercent(
+                calculateAA95GasFloor({
+                    userOps: [op, op7702],
+                    beneficiary
+                }) + 40_000n,
+                105n
+            )
+        )
+    })
+
+    // handleOps calldata: 20,612 bytes for one bigOp, 41,124 for two.
+    it("never returns less than the calldata floor plus 5%", () => {
+        const limit = (userOps: UserOperation[]) =>
+            getLocalBundleGasLimit({ config: eip7976, userOps, beneficiary })
+
+        expect(limit([bigOp])).toBe(1_407_176n)
+        expect(limit([bigOp, bigOp])).toBe(2_785_582n)
+        expect(limit([bigOp])).toBe(
+            scaleBigIntByPercent(
+                getCalldataFloorGas({
+                    config: eip7976,
+                    userOps: [bigOp],
+                    beneficiary
+                }),
+                105n
+            )
+        )
+    })
+
+    // 20,612 bytes of handleOps calldata, 51 of them non-zero: 20,765 tokens.
+    // 105% of 21,000 + 10 per token.
+    it("is raised to the calldata floor under EIP-7623 alone", () => {
+        expect(
+            getLocalBundleGasLimit({
+                config: eip7623,
+                userOps: [bigOp],
+                beneficiary
+            })
+        ).toBe(240_082n)
+    })
+
+    it("keeps the execution gas when it is above the calldata floor", () => {
+        const args = { userOps: [op, op7702], beneficiary }
+
+        expect(getLocalBundleGasLimit({ config: eip7976, ...args })).toBe(
+            getLocalBundleGasLimit({ config: off, ...args })
+        )
+    })
+
+    // Packing calls this for every candidate userOp and already has the sum.
+    it("encodes no userOp when given the sum with both calldata flags off", () => {
+        const { eip7702Auth } = op7702
+        const unencodable = { eip7702Auth } as unknown as UserOperation
+
+        expect(() =>
+            encodeHandleOpsCalldata({ userOps: [unencodable], beneficiary })
+        ).toThrow()
+        expect(
+            getLocalBundleGasLimit({
+                config: off,
+                userOps: [unencodable],
+                beneficiary,
+                aa95GasFloor: 100_000n
+            })
+        ).toBe(147_000n)
+    })
+})
+
+describe("the entry check uses getLocalBundleGasLimit", () => {
+    const send = (config: AltoConfig, userOp: UserOperation) =>
+        addToMempoolIfValid({
+            rpcHandler: {
+                ensureEntryPointIsSupported: vi.fn(),
+                validateUserOpFields: () => [true, ""],
+                config: {
+                    ...config,
+                    chainId: 1,
+                    utilityWalletAddress: beneficiary
+                },
+                logger: pino({ level: "silent" }),
+                eventManager: { emitFailedValidation: vi.fn() }
+            } as unknown as RpcHandler,
+            userOp,
+            entryPoint: "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789",
+            apiVersion: "v2"
+        })
+
+    it("counts the authorization", async () => {
+        const userOp = { ...op7702, callGasLimit: 20_000_000n }
+        const limit = scaleBigIntByPercent(
+            calculateAA95GasFloor({ userOps: [userOp], beneficiary }) + 40_000n,
+            105n
+        )
+
+        await expect(send(off, userOp)).rejects.toThrow(
+            `userOperation exceeds the per-transaction gas cap for this chain (cap: 16777216, required: ~${limit})`
+        )
+    })
+
+    // 260,612 bytes of handleOps calldata: 105% of 21,000 + 64 per byte.
+    it("counts the calldata floor", async () => {
+        const userOp = makeCalldataHeavyOp(260_000)
+
+        await expect(send(eip7976, userOp)).rejects.toThrow(
+            "userOperation exceeds the per-transaction gas cap for this chain (cap: 16777216, required: ~17535176)"
+        )
+        await expect(send(off, userOp)).rejects.toThrow(
+            "userOperation exceeds the per-transaction calldata size cap"
+        )
     })
 })

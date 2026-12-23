@@ -33,7 +33,10 @@ import { type Hex, getAddress, getContract, size, toHex } from "viem"
 import { generatePrivateKey, privateKeyToAddress } from "viem/accounts"
 import type { AltoConfig } from "../createConfig"
 import { bundleByteThreshold, getBundleCaps } from "../executor/bundleCaps"
-import { calculateAA95GasFloor } from "../executor/utils"
+import {
+    calculateAA95GasFloor,
+    getLocalBundleGasLimit
+} from "../executor/utils"
 import { getSerializedHandleOpsTx } from "../rpc/estimation/preVerificationGas"
 import type { Monitor } from "./monitoring"
 import {
@@ -1060,7 +1063,6 @@ export class Mempool {
                 }
                 const processingWrites: Promise<void>[] = []
                 let gasUsed = 0n
-                let eip7702Overhead = 0n
                 const caps = getBundleCaps(this.config)
                 const gasCeiling = minBigInt(maxGasLimit, caps.gasCap)
                 const byteThreshold = bundleByteThreshold(caps.byteCap)
@@ -1250,27 +1252,27 @@ export class Mempool {
                         userOps: [userOp],
                         beneficiary
                     })
-                    if (userOp.eip7702Auth) {
-                        eip7702Overhead += 40_000n
-                    }
 
-                    // Project the ACTUAL submitted tx gas (executor scales the floor
-                    // by 105%), not the raw floor, so the budget matches what the
-                    // node sees against the per-tx gas cap.
-                    const projectedGas = scaleBigIntByPercent(
-                        gasUsed + eip7702Overhead,
-                        105n
-                    )
+                    const candidateUserOps = [
+                        ...currentBundle.userOps.map((info) => info.userOp),
+                        userOp
+                    ]
+
+                    // Project the ACTUAL submitted tx gas, not the raw AA95 sum,
+                    // so the budget matches what the node sees against the
+                    // per-tx gas cap.
+                    const projectedGas = getLocalBundleGasLimit({
+                        config: this.config,
+                        userOps: candidateUserOps,
+                        beneficiary,
+                        aa95GasFloor: gasUsed
+                    })
 
                     // Project the serialized tx byte size if this op is added.
                     // O(n^2): re-serializes the growing candidate bundle per op.
                     // Bounded by bundle size (gas cap keeps n small) and runs once
                     // per bundling tick; switch to a running per-op size delta if
                     // packing latency ever shows up in profiles.
-                    const candidateUserOps = [
-                        ...currentBundle.userOps.map((info) => info.userOp),
-                        userOp
-                    ]
                     const projectedBytes = size(
                         getSerializedHandleOpsTx({
                             userOps: candidateUserOps,

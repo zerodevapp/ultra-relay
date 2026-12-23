@@ -8,15 +8,10 @@ import {
     sendUserOperationSchema
 } from "@alto/types"
 import type * as validation from "@alto/types"
-import {
-    addLogContext,
-    getAAError,
-    scaleBigIntByPercent,
-    timed
-} from "@alto/utils"
+import { addLogContext, getAAError, timed } from "@alto/utils"
 import { type Hex, size } from "viem"
 import { getBundleCaps } from "../../executor/bundleCaps"
-import { calculateAA95GasFloor } from "../../executor/utils"
+import { getLocalBundleGasLimit } from "../../executor/utils"
 import {
     dropNullPaymasterSignature,
     getNonceKeyAndSequence,
@@ -165,13 +160,11 @@ export async function addToMempoolIfValid({
         rpcHandler.config
     )
     if (gasCapProven) {
-        const singleOpGas = scaleBigIntByPercent(
-            calculateAA95GasFloor({
-                userOps: [userOp],
-                beneficiary: rpcHandler.config.utilityWalletAddress
-            }) + (userOp.eip7702Auth ? 40_000n : 0n),
-            105n
-        )
+        const singleOpGas = getLocalBundleGasLimit({
+            config: rpcHandler.config,
+            userOps: [userOp],
+            beneficiary: rpcHandler.config.utilityWalletAddress
+        })
         if (singleOpGas > gasCap) {
             const reason = `userOperation exceeds the per-transaction gas cap for this chain (cap: ${gasCap}, required: ~${singleOpGas})`
             rpcHandler.eventManager.emitFailedValidation(userOpHash, reason)

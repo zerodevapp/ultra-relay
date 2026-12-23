@@ -35,11 +35,7 @@ import { pimlicoSimulationsAbi } from "../types/contracts/PimlicoSimulations"
 import { getEip7702DelegationOverrides } from "../utils/eip7702"
 import { getFilterOpsStateOverride } from "../utils/entryPointOverrides"
 import { getEthCallSender } from "./senderManager"
-import {
-    calculateAA95GasFloor,
-    encodeHandleOpsCalldata,
-    getAuthorizationList
-} from "./utils"
+import { getBundleGasLimit } from "./utils"
 
 export type FilterOpsResult =
     | {
@@ -106,54 +102,6 @@ const getChainSpecificOverhead = async ({
         default:
             return { gasUsed: 0n, gasLimit: 0n }
     }
-}
-
-const getBundleGasLimit = async ({
-    config,
-    userOpBundle,
-    entryPoint,
-    executorAddress
-}: {
-    config: AltoConfig
-    userOpBundle: UserOpInfo[]
-    entryPoint: Address
-    executorAddress: Address
-}): Promise<bigint> => {
-    const { rpcGasEstimate, publicClient } = config
-
-    let gasLimit: bigint
-
-    // On some chains we can't rely on local calculations and have to estimate the gasLimit from RPC
-    if (rpcGasEstimate) {
-        // For 7702 userOps, we need to include the authorizationList so the RPC
-        // can properly simulate with the delegated code in place
-        const authorizationList = getAuthorizationList(userOpBundle)
-
-        gasLimit = await publicClient.estimateGas({
-            to: entryPoint,
-            account: executorAddress,
-            data: encodeHandleOpsCalldata({
-                userOps: userOpBundle.map(({ userOp }) => userOp),
-                beneficiary: executorAddress
-            }),
-            ...(authorizationList ? { authorizationList } : {})
-        })
-    } else {
-        const aa95GasFloor = calculateAA95GasFloor({
-            userOps: userOpBundle.map(({ userOp }) => userOp),
-            beneficiary: executorAddress
-        })
-
-        const eip7702UserOpCount = userOpBundle.filter(
-            ({ userOp }) => userOp.eip7702Auth
-        ).length
-        const eip7702Overhead = BigInt(eip7702UserOpCount) * 40_000n
-
-        // Add 5% safety margin to local estimates.
-        gasLimit = scaleBigIntByPercent(aa95GasFloor + eip7702Overhead, 105n)
-    }
-
-    return gasLimit
 }
 
 const getFilterOpsResult = async ({
@@ -439,7 +387,7 @@ export async function filterOpsAndEstimateGas({
             () =>
                 getBundleGasLimit({
                     config,
-                    userOpBundle: userOpsToBundle,
+                    userOps: userOpsToBundle.map(({ userOp }) => userOp),
                     entryPoint,
                     executorAddress: getEthCallSender({ config }) ?? beneficiary
                 })

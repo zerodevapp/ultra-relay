@@ -7,9 +7,11 @@ import pino from "pino"
 import {
     type Address,
     type Hex,
+    type SignedAuthorizationList,
     decodeFunctionData,
     encodeAbiParameters,
-    encodeErrorResult
+    encodeErrorResult,
+    toHex
 } from "viem"
 import { entryPoint07Abi } from "viem/account-abstraction"
 import { describe, expect, it, vi } from "vitest"
@@ -41,12 +43,12 @@ const userOpInfo = {
     }
 } as unknown as UserOpInfo
 
-const bundle: UserOperationBundle = {
+const makeBundle = (userOps: UserOpInfo[]): UserOperationBundle => ({
     entryPoint: ENTRYPOINT,
     version: "0.6",
-    userOps: [userOpInfo],
+    userOps,
     submissionAttempts: 0
-}
+})
 
 const encodeResult = (rejected: { userOpHash: Hex; revertReason: Hex }[]) =>
     encodeAbiParameters(
@@ -71,6 +73,12 @@ const encodeResult = (rejected: { userOpHash: Hex; revertReason: Hex }[]) =>
         [{ gasUsed: 200_000n, balanceChange: 1n, rejectedUserOps: rejected }]
     )
 
+type EstimateGasArgs = {
+    account: Address
+    data: Hex
+    authorizationList?: SignedAuthorizationList
+}
+
 const makeConfig = (
     call: (args: { account?: Address }) => unknown,
     {
@@ -79,11 +87,13 @@ const makeConfig = (
             { address: EXECUTOR },
             { address: OTHER_EXECUTOR }
         ],
-        estimateGas
+        estimateGas,
+        supportsEip7976 = false
     }: {
         rpcGasEstimate?: boolean
         executorPrivateKeys?: { address: Address }[]
-        estimateGas?: (args: { account: Address; data: Hex }) => unknown
+        estimateGas?: (args: EstimateGasArgs) => unknown
+        supportsEip7976?: boolean
     } = {}
 ) =>
     ({
@@ -94,12 +104,21 @@ const makeConfig = (
         codeOverrideSupport: false,
         chainType: "default",
         rpcGasEstimate,
+        supportsEip7623: false,
+        supportsEip7976,
+        transactionGasStipend: 21_000n,
+        calldataZeroByteGas: 4n,
+        calldataNonZeroByteGas: 16n,
+        eip7623FloorPerTokenGas: 10n,
+        eip7623TokensPerNonzeroByte: 4n,
+        eip7976FloorPerTokenGas: 16n,
+        eip7976FloorPerByteGas: 64n,
         publicClient: { call: vi.fn(call), estimateGas }
     }) as unknown as AltoConfig
 
-const run = (config: AltoConfig) =>
+const run = (config: AltoConfig, userOps: UserOpInfo[] = [userOpInfo]) =>
     filterOpsAndEstimateGas({
-        userOpBundle: bundle,
+        userOpBundle: makeBundle(userOps),
         config,
         logger: pino({ level: "silent" }),
         networkBaseFee: 1n
@@ -144,23 +163,30 @@ describe("filterOpsAndEstimateGas simulation sender", () => {
     })
 })
 
-describe("rpc gas estimate sender", () => {
-    const estimate = async (executorPrivateKeys?: { address: Address }[]) => {
-        const estimateGas = vi.fn(
-            async (_args: { account: Address; data: Hex }) => 500_000n
-        )
+describe("rpc gas estimate", () => {
+    const estimate = async ({
+        executorPrivateKeys,
+        userOps
+    }: {
+        executorPrivateKeys?: { address: Address }[]
+        userOps?: UserOpInfo[]
+    } = {}) => {
+        const estimateGas = vi.fn(async (_args: EstimateGasArgs) => 500_000n)
         const config = makeConfig(async () => ({ data: encodeResult([]) }), {
             rpcGasEstimate: true,
             executorPrivateKeys,
             estimateGas
         })
 
-        const result = await run(config)
+        const result = await run(config, userOps)
 
         expect(result.status).toBe("success")
-        const { account, data } = estimateGas.mock.calls[0][0]
-        const { args } = decodeFunctionData({ abi: EntryPointV06Abi, data })
-        return { account, beneficiary: args?.[1] }
+        const [request] = estimateGas.mock.calls[0]
+        const { args } = decodeFunctionData({
+            abi: EntryPointV06Abi,
+            data: request.data
+        })
+        return { account: request.account, beneficiary: args?.[1], request }
     }
 
     it("estimates from the first executor, which is also the beneficiary", async () => {
@@ -171,9 +197,64 @@ describe("rpc gas estimate sender", () => {
     })
 
     it("falls back to the utility wallet when no executor key is configured", async () => {
-        const { account, beneficiary } = await estimate([])
+        const { account, beneficiary } = await estimate({
+            executorPrivateKeys: []
+        })
 
         expect(account).toBe(UTILITY)
         expect(beneficiary).toBe(UTILITY)
+    })
+
+    it("sends the authorizations of 7702 userOps", async () => {
+        const eip7702Auth = {
+            address: SIMULATION,
+            chainId: 1,
+            nonce: 7,
+            r: `0x${"01".repeat(32)}`,
+            s: `0x${"02".repeat(32)}`,
+            yParity: 0
+        }
+
+        const { request } = await estimate({
+            userOps: [
+                {
+                    ...userOpInfo,
+                    userOp: { ...userOpInfo.userOp, eip7702Auth }
+                } as UserOpInfo
+            ]
+        })
+
+        expect(request.authorizationList).toEqual([eip7702Auth])
+    })
+
+    it("omits the authorization list when no userOp has one", async () => {
+        const { request } = await estimate()
+
+        expect(request).not.toHaveProperty("authorizationList")
+    })
+})
+
+describe("local bundle gas limit", () => {
+    // 20,612 bytes of handleOps calldata: 105% of 21,000 + 64 per byte.
+    it("is at least the calldata floor plus 5%", async () => {
+        const bigOp = {
+            ...userOpInfo,
+            userOp: {
+                ...userOpInfo.userOp,
+                callData: toHex(new Uint8Array(20_000)),
+                callGasLimit: 10_000n,
+                verificationGasLimit: 10_000n
+            }
+        } as UserOpInfo
+        const config = makeConfig(async () => ({ data: encodeResult([]) }), {
+            supportsEip7976: true
+        })
+
+        const result = await run(config, [bigOp])
+
+        expect(result).toMatchObject({
+            status: "success",
+            bundleGasLimit: 1_407_176n
+        })
     })
 })
