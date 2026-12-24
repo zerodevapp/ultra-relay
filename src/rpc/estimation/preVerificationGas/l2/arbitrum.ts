@@ -1,4 +1,4 @@
-// diverges from upstream #616: a price difference, not only layout. We price
+// diverges from upstream #616: this changes prices. We price
 // the dummy-filled userOp, while upstream's shared estimate passes
 // removeZeros: false, see ADR 0009
 

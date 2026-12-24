@@ -31,11 +31,13 @@ gas cap by BEP-652/Osaka-Mendel, activated on mainnet 2026-04-28 (verified
 activated, not just scheduled); mainnet via Fusaka; Arbitrum via ArbOS's
 enforced 32M exec limit and `DataTooLarge` at 117,964. On an unlisted chain
 the caps are a conservative *guess*, and per review (PR #35) a guess may only
-shape packing — never reject or drop a userOp. Guardrails must never reject
-or drop a valid userOp: rejection requires either a proven hard limit or a
-ground-truth node rejection. No runtime cap-probing: nodes expose no reliable
-RPC surface for their per-tx caps, so proven-ness is evidence in code review,
-not a network call.
+shape packing — never reject or drop a userOp. Guardrails must never reject or
+drop a valid userOp: rejection requires either a proven hard limit or a
+ground-truth node rejection. From the Glamsterdam fork, 16,777,216 is no longer
+a hard limit for a whole transaction on mainnet. We keep rejecting there for
+another reason: our simulation cannot measure gas above that amount (ADR 0009).
+No runtime cap-probing: nodes expose no reliable RPC surface for their per-tx
+caps, so proven-ness is evidence in code review, not a network call.
 
 `byteCap` is uniformly the chain's **hard rejection limit** (the size the node
 rejects at), never a pre-margined value. `bundleByteThreshold` applies the 90%
@@ -47,7 +49,8 @@ chose that as its hard limit — it is not our margin applied twice.
 
 ## Enforcement (three layers)
 
-1. **Packing** bounds `scale(floor + eip7702, 105n)` against
+1. **Packing** bounds `getLocalBundleGasLimit` (the local estimate that the
+   submitted gas limit starts from, see ADR 0009) against
    `min(maxGasPerBundle, gasCap)` and serialized bytes against `byteCap × 0.9`.
    Margins are asymmetric on purpose: the gas projection over-counts (safe), the
    byte estimate under-counts the 7702 authList/sig (needs headroom). Applies on
@@ -65,17 +68,17 @@ chose that as its hard limit — it is not our margin applied twice.
    outstanding (packing reforms smaller); a lone over-cap op is dropped
    (`oversized_bundle`) with the dropped-event/status surfaced to the client.
    No retry before the drop: both rejection strings are deterministic for a
-   given op (serialized size and `floor×1.05` gas limit are pure functions of
-   the op's fields), so a retry re-sends an identical tx to an identical
-   rejection.
+   given op (serialized size and the local gas limit, see ADR 0009, depend only
+   on the op's fields and the relay's config), so a retry re-sends an identical
+   tx to an identical rejection.
 
 ## Considered options (layer 3)
 
 We chose **resubmit-reform** over an explicit post-send splitter. Reform is
 correct and simplest *when packing's estimate matches the submitted gas*, which
-holds while `rpc-gas-estimate=false` (the default — local `floor×1.05`
-estimation). An explicit splitter converges even under estimate drift but costs
-more code and a wasted send per oversize.
+holds while `rpc-gas-estimate=false` (the default, where both use the local
+estimate of ADR 0009). An explicit splitter converges even under estimate drift
+but costs more code and a wasted send per oversize.
 
 ## Consequences
 
@@ -89,7 +92,6 @@ more code and a wasted send per oversize.
   ceiling is the `min` of the two. Until then an op in
   `(maxGasPerBundle, gasCap]` passes ingress and packs alone, which is correct
   (it is sent and included) but not batched.
-- **Upgrade trigger:** if any chain sets `rpc-gas-estimate=true`, packing's
-  floor projection can under-estimate the RPC-estimated submitted gas and layer 3
-  can loop on the same bundle. At that point switch layer 3 to the explicit
-  post-send half-split (marked with a `ponytail:` comment at the catch site).
+- `rpc-gas-estimate=true` can make packing's local estimate differ from the
+  RPC-estimated submitted gas. This no longer makes layer 3 loop on the same
+  bundle, because each userOp is then retried alone (ADR 0006).
