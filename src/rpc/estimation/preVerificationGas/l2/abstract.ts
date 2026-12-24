@@ -13,7 +13,7 @@ import {
 } from "viem"
 import type { AltoConfig } from "../../../../createConfig"
 import { encodeHandleOpsCalldata } from "../../../../executor/utils"
-import { calcExecutionPvgComponent } from "../execution"
+import { getBasePvgComponent, getDynamicPvgComponent } from "../base"
 
 export async function calcAbstractPvg(
     publicClient: PublicClient<Transport, Chain | undefined>,
@@ -75,18 +75,23 @@ export async function calcAbstractPvg(
     const memoryGas = bytes * MEMORY_GAS_PER_BYTE
 
     // Calculate base execution gas (staticFee in original implementation).
-    // Every Glamsterdam flag is off: Abstract does not price gas like Ethereum,
-    // and the formula below multiplies this by eight.
-    const staticFee = await calcExecutionPvgComponent({
-        userOp: op,
-        entryPoint,
+    // The calldata floor and every Glamsterdam flag are off: Abstract does not
+    // price gas like Ethereum, and the formula below multiplies this by eight.
+    const staticFeeConfig = {
+        ...config,
         supportsEip7623: false,
-        config: {
-            ...config,
-            supportsEip7976: false,
-            supportsEip2780: false,
-            supportsEip8037: false
-        }
+        supportsEip7976: false,
+        supportsEip2780: false,
+        supportsEip8037: false
+    }
+    const staticFee = getBasePvgComponent({
+        userOp: op,
+        config: staticFeeConfig,
+        dynamicPvgComponent: await getDynamicPvgComponent({
+            userOp: op,
+            entryPoint,
+            config: staticFeeConfig
+        })
     })
 
     // Calculate interpreter premium (execution overhead for zkSync VM)

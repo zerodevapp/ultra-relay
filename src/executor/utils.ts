@@ -30,8 +30,8 @@ import { EIP2780_MAX_AUTH_GAS, getEip7702AuthAddress } from "../utils/eip7702"
 import { EIP8037_NEW_SLOT_STATE_GAS } from "../utils/eip8037"
 
 // Gas the bundle's EIP-7702 authorizations cost on top of running its userOps.
-// This is the bundle's worst case; the quote has a function of the same name for
-// one userOp's exact cost.
+// This is the bundle's worst case; the quote's getEip7702Overhead has one
+// userOp's exact cost.
 // diverges from upstream #776: upstream has this inline in getBundleGasLimit.
 // The entry check and packing need it too, see ADR 0009
 export const getEip7702AuthGas = ({

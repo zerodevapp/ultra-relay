@@ -1,14 +1,20 @@
+import { setTimeout } from "node:timers/promises"
 import type { GasPriceManager } from "@alto/handlers"
 import type { UserOperation } from "@alto/types"
 import pino from "pino"
 import { type Address, type Hex, concat, toHex, zeroAddress } from "viem"
+import { privateKeyToAccount } from "viem/accounts"
 import { describe, expect, test, vi } from "vitest"
 import type { AltoConfig } from "../../../createConfig"
 import { ethEstimateUserOperationGasHandler } from "../../methods/eth_estimateUserOperationGas"
 import { addToMempoolIfValid } from "../../methods/eth_sendUserOperation"
-import type { RpcHandler } from "../../rpcHandler"
+import { RpcHandler } from "../../rpcHandler"
 import { encodeUserOp } from "./encodeUserOp"
-import { calcExecutionPvgComponent, calcL2PvgComponent } from "./index"
+import {
+    getBasePvgComponent,
+    getDynamicPvgComponent,
+    getL2PvgComponent
+} from "./index"
 
 // The calculator reaches utils/logger, which builds a Logtail transport at
 // module load when BETTER_STACK_TOKEN is set.
@@ -33,6 +39,7 @@ const off = {
     v7CallGasLimitMultiplier: 100n,
     v7PaymasterPostOpGasLimitMultiplier: 100n
 } as unknown as AltoConfig
+const eip7623 = { ...off, supportsEip7623: true } as AltoConfig
 const eip7976 = { ...off, supportsEip7976: true } as AltoConfig
 
 const sender: Address = "0x1111111111111111111111111111111111111111"
@@ -54,17 +61,24 @@ const bigOp: UserOperation = {
     signature: "0x"
 }
 
-const quote = ({
+const quote = async ({
     config,
-    userOp = bigOp,
-    supportsEip7623 = false
+    userOp = bigOp
 }: {
     config: AltoConfig
     userOp?: UserOperation
-    supportsEip7623?: boolean
-}) => calcExecutionPvgComponent({ userOp, entryPoint, supportsEip7623, config })
+}) =>
+    getBasePvgComponent({
+        userOp,
+        config,
+        dynamicPvgComponent: await getDynamicPvgComponent({
+            userOp,
+            entryPoint,
+            config
+        })
+    })
 
-describe("calcExecutionPvgComponent with EIP-7976", () => {
+describe("getBasePvgComponent with EIP-7976", () => {
     const encoded = encodeUserOp(bigOp)
     const nonZeroBytes = BigInt(encoded.filter((byte) => byte !== 0).length)
     const tokens = BigInt(encoded.length) + 3n * nonZeroBytes
@@ -79,13 +93,13 @@ describe("calcExecutionPvgComponent with EIP-7976", () => {
     })
 
     test("wins over EIP-7623 when both are on", async () => {
-        expect(await quote({ config: eip7976, supportsEip7623: true })).toBe(
-            1_335_864n
-        )
+        const both = { ...eip7976, supportsEip7623: true } as AltoConfig
+
+        expect(await quote({ config: both })).toBe(1_335_864n)
     })
 
     test("keeps the EIP-7623 quote with the flag off", async () => {
-        expect(await quote({ config: off, supportsEip7623: true })).toBe(
+        expect(await quote({ config: eip7623 })).toBe(
             21_000n + 10n * tokens - usedGas
         )
     })
@@ -110,12 +124,12 @@ const delegate: Address = "0x2222222222222222222222222222222222222222"
 
 const plainOp: UserOperation = { ...bigOp, callData: "0xb61d27f6" }
 
-const withAuth = (address: Address = delegate): UserOperation => ({
+const withAuth = (address: Address = delegate, nonce = 0): UserOperation => ({
     ...plainOp,
     eip7702Auth: {
         address,
         chainId: 1,
-        nonce: 0,
+        nonce,
         r: `0x${"01".repeat(32)}`,
         s: `0x${"02".repeat(32)}`,
         yParity: 0
@@ -160,34 +174,56 @@ const expectNoStateReads = (publicClient: MockPublicClient) => {
     }
 }
 
-describe("calcExecutionPvgComponent with EIP-2780", () => {
-    // Each account state carries one signal only, so that ignoring any of them
-    // changes a result.
+describe("getDynamicPvgComponent with EIP-2780", () => {
+    const dynamic = (config: AltoConfig, userOp: UserOperation) =>
+        getDynamicPvgComponent({ userOp, entryPoint, config })
+
+    // The authorization carries the account's nonce, as validateEip7702Auth
+    // requires. It decides what is read.
     const cases: {
         name: string
         state: AccountState
         authDelegate?: Address
         gas: bigint
+        read?: keyof MockPublicClient
     }[] = [
         {
             name: "an account that does not exist",
             state: {},
-            gas: 235_606n
+            gas: 235_606n,
+            read: "getBalance"
         },
         {
             name: "a funded account with nonce 0",
             state: { balance: 1n },
-            gas: 52_006n
+            gas: 52_006n,
+            read: "getBalance"
+        },
+        {
+            name: "a missing account and no delegate",
+            state: {},
+            authDelegate: zeroAddress,
+            gas: 200_416n,
+            read: "getBalance"
         },
         {
             name: "an existing account without a delegate",
             state: { nonce: 1, code: "0x" },
-            gas: 52_006n
+            gas: 52_006n,
+            read: "getCode"
+        },
+        // viem returns undefined, not "0x", when there is no code.
+        {
+            name: "an existing account with undefined code",
+            state: { nonce: 1 },
+            gas: 52_006n,
+            read: "getCode"
         },
         {
             name: "an account that is already delegated",
-            state: { code: concat(["0xef0100", delegate]) },
-            gas: 16_816n
+            state: { nonce: 1, code: concat(["0xef0100", delegate]) },
+            gas: 16_816n,
+            read: "getCode"
         },
         {
             name: "an authorization that clears the delegate",
@@ -198,30 +234,44 @@ describe("calcExecutionPvgComponent with EIP-2780", () => {
         // Not a delegation: the 0xef0100 prefix decides, not having code.
         {
             name: "an account with contract code",
-            state: { code: "0x6080604052" },
-            gas: 52_006n
+            state: { nonce: 1, code: "0x6080604052" },
+            gas: 52_006n,
+            read: "getCode"
         }
     ]
 
     test.each(cases)(
-        "adds $gas gas for $name",
-        async ({ state, authDelegate, gas }) => {
+        "is $gas gas for $name",
+        async ({ state, authDelegate, gas, read }) => {
             const publicClient = makePublicClient(state)
-            const config = withClient(publicClient)
+            const userOp = withAuth(authDelegate, state.nonce)
 
-            const authorized = await quote({
-                config,
-                userOp: withAuth(authDelegate)
-            })
-
-            expect(
-                authorized - (await quote({ config, userOp: plainOp }))
-            ).toBe(gas)
-            const { readContract, ...accountReads } = publicClient
-            for (const read of Object.values(accountReads)) {
-                expect(read.mock.calls).toEqual([[{ address: sender }]])
+            expect(await dynamic(withClient(publicClient), userOp)).toBe(gas)
+            for (const [name, { mock }] of Object.entries(publicClient)) {
+                expect(mock.calls, name).toEqual(
+                    name === read ? [[{ address: sender }]] : []
+                )
             }
-            expect(readContract).not.toHaveBeenCalled()
+        }
+    )
+
+    test.each([
+        { contractAddress: delegate, gas: 235_606n },
+        { contractAddress: zeroAddress, gas: 200_416n }
+    ])(
+        "is $gas gas for the contractAddress $contractAddress",
+        async ({ contractAddress, gas }) => {
+            const { address, ...auth } = withAuth().eip7702Auth as {
+                address: Address
+            }
+            const userOp = {
+                ...plainOp,
+                eip7702Auth: { ...auth, contractAddress }
+            } as UserOperation
+
+            expect(await dynamic(withClient(makePublicClient()), userOp)).toBe(
+                gas
+            )
         }
     )
 
@@ -237,32 +287,31 @@ describe("calcExecutionPvgComponent with EIP-2780", () => {
         expect(await quote({ config, userOp })).toBe(1_335_864n)
     })
 
-    test("reads no state for a userOp without an authorization", async () => {
+    test("is 0 and reads no state without an authorization", async () => {
         const publicClient = makePublicClient()
 
-        await quote({ config: withClient(publicClient), userOp: plainOp })
-
+        expect(await dynamic(withClient(publicClient), plainOp)).toBe(0n)
         expectNoStateReads(publicClient)
     })
 
-    test("adds 25,000 gas and reads no state with the flag off", async () => {
+    test("is 25,000 gas and reads no state with the flag off", async () => {
         const publicClient = makePublicClient()
-        const config = withClient(publicClient, {})
 
-        const authorized = await quote({ config, userOp: withAuth() })
-
-        expect(authorized - (await quote({ config, userOp: plainOp }))).toBe(
+        expect(await dynamic(withClient(publicClient, {}), withAuth())).toBe(
             25_000n
         )
         expectNoStateReads(publicClient)
     })
 
-    test("fails when a state read fails", async () => {
+    test.each([
+        { read: "getBalance" as const, nonce: 0 },
+        { read: "getCode" as const, nonce: 1 }
+    ])("fails when $read fails", async ({ read, nonce }) => {
         const publicClient = makePublicClient()
-        publicClient.getBalance.mockRejectedValue(new Error("node is down"))
+        publicClient[read].mockRejectedValue(new Error("node is down"))
 
         await expect(
-            quote({ config: withClient(publicClient), userOp: withAuth() })
+            dynamic(withClient(publicClient), withAuth(delegate, nonce))
         ).rejects.toThrow("node is down")
     })
 })
@@ -285,7 +334,7 @@ const userOp07: UserOperation = {
     signature: "0x"
 }
 
-describe("calcExecutionPvgComponent with EIP-8037", () => {
+describe("getDynamicPvgComponent with EIP-8037", () => {
     const flags = { supportsEip8037: true }
     const paymaster: Address = "0x3333333333333333333333333333333333333333"
 
@@ -395,14 +444,34 @@ describe("calcExecutionPvgComponent with EIP-8037", () => {
     })
 })
 
-// Both methods add the quote to another number. If eth_sendUserOperation did not
-// await it, the comparison with preVerificationGas would always be false, and
-// any preVerificationGas would pass.
+// Both methods must await getDynamicPvgComponent before they add it to the quote.
+// If eth_sendUserOperation did not, the comparison with preVerificationGas would
+// always be false, and any preVerificationGas would pass.
 describe("the RPC methods charge the authorization and the refund", () => {
     const flags = { supportsEip2780: true, supportsEip8037: true }
     const pass = async () => [true, ""]
 
-    const makeRpcHandler = (publicClient: MockPublicClient) =>
+    const simulation = {
+        result: "success",
+        data: {
+            callGasLimit: 100_000n,
+            verificationGasLimit: 100_000n,
+            executionResult: { preOpGas: 100_000n, paid: 200_000n }
+        }
+    }
+
+    type Overrides = {
+        config?: Record<string, unknown>
+        simulate?: () => Promise<unknown>
+        validateEip7702Auth?: RpcHandler["validateEip7702Auth"]
+        gasPriceManager?: Record<string, unknown>
+        eip7702CodeCache?: Map<Address, boolean>
+    }
+
+    const makeRpcHandler = (
+        publicClient: MockPublicClient,
+        { config, simulate = async () => simulation, ...rest }: Overrides = {}
+    ) =>
         ({
             config: {
                 ...withClient(publicClient, flags),
@@ -412,7 +481,8 @@ describe("the RPC methods charge the authorization and the refund", () => {
                 simulationVerificationGasLimit: 1_000_000n,
                 paymasterGasLimitMultiplier: 100n,
                 v6PreVerificationGasLimitMultiplier: 100n,
-                dangerousSkipUserOperationValidation: true
+                dangerousSkipUserOperationValidation: true,
+                ...config
             },
             logger: pino({ level: "silent" }),
             eventManager: { emitFailedValidation: vi.fn() },
@@ -424,38 +494,54 @@ describe("the RPC methods charge the authorization and the refund", () => {
             mempool: { getQueuedOutstandingUserOps: async () => [], add: pass },
             validator: {
                 validateUserOp: async () => ({}),
-                getExecutionResult: async () => ({
-                    result: "success",
-                    data: {
-                        callGasLimit: 100_000n,
-                        verificationGasLimit: 100_000n,
-                        executionResult: { preOpGas: 100_000n, paid: 200_000n }
-                    }
-                }),
+                getExecutionResult: simulate,
                 validateHandleOp: async ({
                     userOp
                 }: { userOp: UserOperation }) => userOp
-            }
+            },
+            ...rest
         }) as unknown as RpcHandler
 
     const send = ({
         publicClient,
         userOp,
         apiVersion = "v2",
-        boost = false
+        boost = false,
+        overrides
     }: {
         publicClient: MockPublicClient
         userOp: UserOperation
         apiVersion?: "v1" | "v2"
         boost?: boolean
+        overrides?: Overrides
     }) =>
         addToMempoolIfValid({
-            rpcHandler: makeRpcHandler(publicClient),
+            rpcHandler: makeRpcHandler(publicClient, overrides),
             userOp,
             entryPoint,
             apiVersion,
             boost
         })
+
+    const estimate = async ({
+        publicClient,
+        userOp,
+        overrides
+    }: {
+        publicClient: MockPublicClient
+        userOp: UserOperation
+        overrides?: Overrides
+    }) =>
+        ethEstimateUserOperationGasHandler.handler({
+            rpcHandler: makeRpcHandler(publicClient, overrides),
+            params: [userOp, entryPoint],
+            apiVersion: "v2"
+        })
+
+    const methods = [
+        { method: "eth_sendUserOperation", call: send },
+        { method: "eth_estimateUserOperationGas", call: estimate }
+    ]
 
     test("eth_sendUserOperation rejects one gas below the quote", async () => {
         const publicClient = makePublicClient()
@@ -503,13 +589,9 @@ describe("the RPC methods charge the authorization and the refund", () => {
     )
 
     test("eth_estimateUserOperationGas quotes both", async () => {
-        const estimate = async (userOp: UserOperation, deposit = 0n) => {
+        const quoteOf = async (userOp: UserOperation, deposit = 0n) => {
             const publicClient = makePublicClient({ deposit })
-            const result = await ethEstimateUserOperationGasHandler.handler({
-                rpcHandler: makeRpcHandler(publicClient),
-                params: [userOp, entryPoint],
-                apiVersion: "v2"
-            })
+            const result = await estimate({ publicClient, userOp })
             expect(publicClient.readContract.mock.calls[0][0]).toMatchObject({
                 address: entryPoint,
                 args: [sender]
@@ -517,16 +599,181 @@ describe("the RPC methods charge the authorization and the refund", () => {
             return result.preVerificationGas
         }
 
-        const plain = await estimate(plainOp)
+        const plain = await quoteOf(plainOp)
 
-        expect((await estimate(withAuth())) - plain).toBe(235_606n)
-        expect(plain - (await estimate(plainOp, 1n))).toBe(97_920n)
+        expect((await quoteOf(withAuth())) - plain).toBe(235_606n)
+        expect(plain - (await quoteOf(plainOp, 1n))).toBe(97_920n)
     })
+
+    // At this gas price Etherlink's part is larger than everything else. The
+    // calldata floor absorbs the authorization and the refund, but not that.
+    describe("on Etherlink, when the calldata floor wins", () => {
+        const userOp = { ...withAuth(), callData: bigOp.callData }
+        const overrides = {
+            config: { chainType: "etherlink", supportsEip7976: true },
+            gasPriceManager: {
+                getHighestMaxFeePerGas: async () => 1n,
+                getGasPrice: async () => ({ maxFeePerGas: 1n })
+            }
+        }
+        // The part depends on the size of the transaction, not on its gas limits.
+        const l2PvgComponent = () =>
+            getL2PvgComponent({
+                ...(overrides as unknown as {
+                    config: AltoConfig
+                    gasPriceManager: GasPriceManager
+                }),
+                userOp,
+                entryPoint,
+                validate: true
+            })
+
+        test("eth_sendUserOperation adds the L2 part", async () => {
+            const required = 1_335_864n + (await l2PvgComponent())
+
+            await expect(
+                send({ publicClient: makePublicClient(), userOp, overrides })
+            ).rejects.toThrow(`required: ${required},`)
+        })
+
+        test("eth_estimateUserOperationGas adds the L2 part", async () => {
+            const quoteOn = async (chainType: string) => {
+                const { preVerificationGas } = await estimate({
+                    publicClient: makePublicClient(),
+                    userOp,
+                    overrides: {
+                        ...overrides,
+                        config: { ...overrides.config, chainType }
+                    }
+                })
+                return preVerificationGas
+            }
+
+            expect(
+                (await quoteOn("etherlink")) - (await quoteOn("default"))
+            ).toBe(await l2PvgComponent())
+        })
+    })
+
+    test.each(methods)(
+        "$method reads no state with the flags off",
+        async ({ call }) => {
+            const publicClient = makePublicClient()
+
+            await call({
+                publicClient,
+                userOp: { ...withAuth(), preVerificationGas: 1_000_000n },
+                overrides: { config: off }
+            })
+
+            expectNoStateReads(publicClient)
+        }
+    )
+
+    test("eth_estimateUserOperationGas reads the state alongside the simulation", async () => {
+        const events: string[] = []
+        const slowly =
+            <T>(name: string, value: T) =>
+            async () => {
+                events.push(`${name} started`)
+                await setTimeout(10)
+                events.push(`${name} ended`)
+                return value
+            }
+        const publicClient = makePublicClient()
+        publicClient.getBalance.mockImplementation(slowly("balance", 0n))
+        publicClient.readContract.mockImplementation(slowly("deposit", 0n))
+
+        await estimate({
+            publicClient,
+            userOp: withAuth(),
+            overrides: { simulate: slowly("simulation", simulation) }
+        })
+
+        expect(events.slice(0, 3).sort()).toEqual([
+            "balance started",
+            "deposit started",
+            "simulation started"
+        ])
+    })
+
+    // The read fails before anything else is done, so a promise that nobody
+    // waits for yet would surface as an unhandled rejection.
+    test.each(methods)(
+        "$method fails cleanly when a state read fails",
+        async ({ call }) => {
+            const publicClient = makePublicClient()
+            publicClient.getBalance.mockRejectedValue(new Error("node is down"))
+            const slowly = <T>(value: T) => setTimeout(10, value)
+            const onUnhandledRejection = vi.fn()
+            process.on("unhandledRejection", onUnhandledRejection)
+
+            try {
+                await expect(
+                    call({
+                        publicClient,
+                        userOp: withAuth(),
+                        overrides: {
+                            config: { chainType: "etherlink" },
+                            gasPriceManager: {
+                                getHighestMaxFeePerGas: () => slowly(1n),
+                                getGasPrice: () => slowly({ maxFeePerGas: 1n })
+                            },
+                            simulate: () => slowly(simulation)
+                        }
+                    })
+                ).rejects.toThrow("node is down")
+                await setTimeout(50)
+            } finally {
+                process.off("unhandledRejection", onUnhandledRejection)
+            }
+
+            expect(onUnhandledRejection).not.toHaveBeenCalled()
+        }
+    )
+
+    // The quote trusts the authorization's nonce, so this check must run on
+    // both paths, and its error must win over the quote's.
+    test.each(methods)(
+        "$method rejects an authorization with the wrong nonce",
+        async ({ call }) => {
+            // Anvil's first public test account.
+            const account = privateKeyToAccount(
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+            )
+            const eip7702Auth = await account.signAuthorization({
+                address: delegate,
+                chainId: 10,
+                nonce: 0
+            })
+            const callAt = (nonce: number, preVerificationGas: bigint) =>
+                call({
+                    publicClient: makePublicClient({ nonce }),
+                    userOp: {
+                        ...plainOp,
+                        sender: account.address,
+                        preVerificationGas,
+                        eip7702Auth
+                    } as UserOperation,
+                    overrides: {
+                        config: { codeOverrideSupport: true },
+                        validateEip7702Auth:
+                            RpcHandler.prototype.validateEip7702Auth,
+                        eip7702CodeCache: new Map([[delegate, true]])
+                    }
+                })
+
+            await expect(callAt(1, 0n)).rejects.toThrow(
+                "The nonce does not match the userOperation sender address"
+            )
+            await expect(callAt(0, 1_000_000n)).resolves.toBeDefined()
+        }
+    )
 })
 
-describe("calcL2PvgComponent on Abstract", () => {
+describe("getL2PvgComponent on Abstract", () => {
     const l2Component = (config: AltoConfig, userOp = bigOp) =>
-        calcL2PvgComponent({
+        getL2PvgComponent({
             config: {
                 ...config,
                 chainType: "abstract",
@@ -544,7 +791,8 @@ describe("calcL2PvgComponent on Abstract", () => {
         })
 
     // Its formula multiplies the base cost by eight.
-    test("ignores the Glamsterdam flags", async () => {
+    test("ignores the calldata floor and Glamsterdam flags", async () => {
+        expect(await l2Component(eip7623)).toBe(await l2Component(off))
         expect(await l2Component(eip7976)).toBe(await l2Component(off))
 
         // This publicClient has no state reads, so one would throw.

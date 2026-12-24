@@ -3,7 +3,11 @@ import type { UserOperation } from "@alto/types"
 import { type Address, type Hex, concat, pad, toHex } from "viem"
 import { describe, expect, test, vi } from "vitest"
 import type { AltoConfig } from "../../../createConfig"
-import { calcExecutionPvgComponent, calcL2PvgComponent } from "./index"
+import {
+    getBasePvgComponent,
+    getDynamicPvgComponent,
+    getL2PvgComponent
+} from "./index"
 
 // The calculator reaches utils/logger, which builds a Logtail transport at
 // module load when BETTER_STACK_TOKEN is set.
@@ -125,22 +129,26 @@ const versions = [
     }
 ]
 
+const quoteWith = async (userOp: UserOperation, altoConfig: AltoConfig) =>
+    getBasePvgComponent({
+        userOp,
+        config: altoConfig,
+        dynamicPvgComponent: await getDynamicPvgComponent({
+            userOp,
+            entryPoint,
+            config: altoConfig
+        })
+    })
+
 const quote = async (
     userOp: UserOperation,
     altoConfig: AltoConfig = config
 ) => ({
-    standard: await calcExecutionPvgComponent({
-        userOp,
-        entryPoint,
-        supportsEip7623: false,
-        config: altoConfig
+    standard: await quoteWith(userOp, {
+        ...altoConfig,
+        supportsEip7623: false
     }),
-    eip7623: await calcExecutionPvgComponent({
-        userOp,
-        entryPoint,
-        supportsEip7623: true,
-        config: altoConfig
-    })
+    eip7623: await quoteWith(userOp, { ...altoConfig, supportsEip7623: true })
 })
 
 // 20,000 zero bytes of callData and almost no execution gas, so the EIP-7623
@@ -190,7 +198,7 @@ const gasPriceManager = {
     }
 } as unknown as GasPriceManager
 
-describe("calcExecutionPvgComponent", () => {
+describe("getBasePvgComponent", () => {
     test("every EntryPoint shape", async () => {
         const results = Object.fromEntries(
             await Promise.all(
@@ -400,7 +408,7 @@ describe("calcExecutionPvgComponent", () => {
     })
 })
 
-describe("calcL2PvgComponent", () => {
+describe("getL2PvgComponent", () => {
     test("every stubbed chain type, when validating", async () => {
         const results: Record<string, bigint> = {}
 
@@ -414,7 +422,7 @@ describe("calcL2PvgComponent", () => {
                 plain: userOp07,
                 eip7702Auth: { ...userOp07, eip7702Auth } as UserOperation
             })) {
-                results[`${chainType} ${name}`] = await calcL2PvgComponent({
+                results[`${chainType} ${name}`] = await getL2PvgComponent({
                     config: {
                         ...config,
                         chainType,
