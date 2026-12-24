@@ -12,6 +12,7 @@ import {
 import {
     type Logger,
     getRequiredPrefund,
+    maxBigInt,
     minBigInt,
     scaleBigIntByPercent,
     timed,
@@ -35,7 +36,11 @@ import { pimlicoSimulationsAbi } from "../types/contracts/PimlicoSimulations"
 import { getEip7702DelegationOverrides } from "../utils/eip7702"
 import { getFilterOpsStateOverride } from "../utils/entryPointOverrides"
 import { getEthCallSender } from "./senderManager"
-import { getBundleGasLimit } from "./utils"
+import {
+    getBundleGasLimit,
+    getCalldataFloorGas,
+    getEip7702AuthGas
+} from "./utils"
 
 export type FilterOpsResult =
     | {
@@ -373,13 +378,35 @@ export async function filterOpsAndEstimateGas({
             }
         }
 
-        // find overhead that can't be calculated onchain
-        const bundleGasUsed =
-            filterOpsResult.gasUsed + 21_000n + offChainOverhead.gasUsed
+        const bundledUserOps = userOpsToBundle.map(({ userOp }) => userOp)
+        // An RPC estimate is sent from an executor: paymasters allowlist the
+        // executors that bundle, not the utility wallet. Mirrors upstream Alto
+        // 2fef849b. It is also the beneficiary in the calldata, so the calldata
+        // floor and the gas limit must both use it.
+        const executorAddress = getEthCallSender({ config }) ?? beneficiary
 
-        // Find gasLimit needed for this bundle. An RPC estimate is sent from an
-        // executor: paymasters allowlist the executors that bundle, not the
-        // utility wallet. Mirrors upstream Alto 2fef849b.
+        // The simulation fakes the EIP-7702 delegations with a state override,
+        // so it misses the gas of the authorizations. Without EIP-2780 we leave
+        // them out, so bids on other chains stay as they are.
+        // diverges from upstream #543: upstream leaves out both the
+        // authorization gas and the calldata floor, so it can bid more than the
+        // bundle earns, see ADR 0009
+        const authorizationGas = config.supportsEip2780
+            ? getEip7702AuthGas({ config, userOps: bundledUserOps })
+            : 0n
+        const bundleGasUsed =
+            maxBigInt(
+                filterOpsResult.gasUsed + 21_000n + authorizationGas,
+                getCalldataFloorGas({
+                    config,
+                    userOps: bundledUserOps,
+                    beneficiary: executorAddress
+                })
+            ) +
+            // overhead that can't be calculated onchain
+            offChainOverhead.gasUsed
+
+        // Find gasLimit needed for this bundle.
         const bundleGasLimit = await timed(
             logger,
             "getBundleGasLimit",
@@ -387,9 +414,9 @@ export async function filterOpsAndEstimateGas({
             () =>
                 getBundleGasLimit({
                     config,
-                    userOps: userOpsToBundle.map(({ userOp }) => userOp),
+                    userOps: bundledUserOps,
                     entryPoint,
-                    executorAddress: getEthCallSender({ config }) ?? beneficiary
+                    executorAddress
                 })
         )
 
