@@ -53,7 +53,7 @@ export type FilterOpsResult =
       }
     | {
           status: "unhandled_error"
-          rejectedUserOps: RejectedUserOp[]
+          error: unknown
       }
     | {
           status: "all_ops_rejected"
@@ -456,13 +456,8 @@ export async function filterOpsAndEstimateGas({
     } catch (err) {
         logger.error({ err }, "Encountered unhandled error during filterOps")
         sentry.captureException(err)
-        const rejectedUserOps = userOps.map((userOp) => ({
-            ...userOp,
-            reason: "filterOps simulation error"
-        }))
-        return {
-            status: "unhandled_error",
-            rejectedUserOps
-        }
+        // A failed simulation says nothing about any one userOperation.
+        // diverges from upstream #543: upstream rejects every userOp, see ADR 0006
+        return { status: "unhandled_error", error: err }
     }
 }

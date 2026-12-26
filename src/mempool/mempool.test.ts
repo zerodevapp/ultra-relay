@@ -3142,7 +3142,8 @@ describe("Mempool.resubmitUserOps limit", () => {
         "insufficient_funds",
         "stuck_bundle_detach_failed",
         "bundle_handoff_failed",
-        "send_transport_error"
+        "send_transport_error",
+        "filterops_transport_error"
     ]
 
     // The real memory store and the real dropUserOps, so only the monitor and
@@ -4223,6 +4224,58 @@ describe("isolation and successor hold", () => {
             // The first write failed; the second was still attempted.
             expect(storeSpies.addOutstanding).toHaveBeenCalledTimes(2)
             expect(await outstandingIds(store, ENTRY_POINT_V06)).toEqual([3])
+        })
+    })
+
+    describe("after a failed bundle simulation", () => {
+        // Bundles these userOps together, then puts them back the way a
+        // failed simulation does.
+        const failTogether = async (userOps: UserOpInfo[]) => {
+            const { config } = chainConfig()
+            const harness = makeHarness({
+                config,
+                monitor: { setUserOpStatus: vi.fn() } as unknown as Monitor,
+                eventManager: {
+                    emitAddedToMempool: vi.fn()
+                } as unknown as EventManager
+            })
+            const { mempool, store } = harness
+            const dropSpy = vi.spyOn(mempool, "dropUserOps")
+            await seedOutstanding(store, ENTRY_POINT_V06, userOps)
+            const [bundle, ...others] = await mempool.getBundles()
+            expect(bundle.userOps).toHaveLength(userOps.length)
+            expect(others).toEqual([])
+
+            await mempool.resubmitUserOps({
+                userOps: bundle.userOps,
+                entryPoint: ENTRY_POINT_V06,
+                reason: "filterops_unhandled_error"
+            })
+            return { ...harness, dropSpy }
+        }
+
+        it("retries each userOp alone", async () => {
+            const { mempool, dropSpy } = await failTogether(
+                [1, 2, 3].map((id) => makeUserOpInfoV06(id))
+            )
+
+            expect(bundleIds(await mempool.getBundles())).toEqual([
+                [1],
+                [2],
+                [3]
+            ])
+            expect(dropSpy).not.toHaveBeenCalled()
+        })
+
+        it("sends the first nonce of a sender alone and holds the second", async () => {
+            const { mempool, store, dropSpy } = await failTogether([
+                slotOp(1, 0n),
+                slotOp(2, 1n)
+            ])
+
+            expect(bundleIds(await mempool.getBundles())).toEqual([[1]])
+            expect(await outstandingIds(store, ENTRY_POINT_V06)).toEqual([2])
+            expect(dropSpy).not.toHaveBeenCalled()
         })
     })
 

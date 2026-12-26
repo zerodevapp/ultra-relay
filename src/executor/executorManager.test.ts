@@ -1,4 +1,5 @@
 import type {
+    SubmittedBundleInfo,
     UserOpInfo,
     UserOperation06,
     UserOperationBundle
@@ -2127,6 +2128,12 @@ const requeueArgs = (
 // A failed wallet wait requeues under its own reason.
 const WALLET_FAILED = "wallet_acquisition_failed"
 
+// What Executor.bundle returns when the simulation itself fails.
+const SIMULATION_FAILURES = [
+    "filterops_unhandled_error",
+    "filterops_transport_error"
+] as const
+
 // Exactly one dispatch, which resolved undefined, with nothing unhandled.
 const RESOLVED_QUIETLY = {
     unhandled: [],
@@ -2185,6 +2192,35 @@ describe("sendBundleToExecutor failure recovery", () => {
             )
             expect(send.markWalletProcessed).toHaveBeenCalledTimes(1)
         })
+
+        it.each(SIMULATION_FAILURES)(
+            "requeues every userOp of a failed simulation and counts the failed bundle: %s",
+            async (reason) => {
+                const send = makeSend()
+                const inc = vi.fn()
+                const bundlesSubmitted = vi.fn(() => ({ inc }))
+                send.manager.metrics.bundlesSubmitted.labels = bundlesSubmitted
+                const userOps = makeUserOps()
+                send.bundle.mockResolvedValueOnce({
+                    success: false,
+                    reason,
+                    rejectedUserOps: [],
+                    recoverableOps: userOps
+                } as never)
+
+                expect(await run(send, userOps)).toEqual(RESOLVED_QUIETLY)
+
+                expect(send.resubmitUserOps.mock.calls).toEqual([
+                    [requeueArgs(userOps, reason)]
+                ])
+                expect(send.dropUserOps.mock.calls).toEqual([[ENTRY_POINT, []]])
+                expect(send.markWalletProcessed).toHaveBeenCalledTimes(1)
+                expect(bundlesSubmitted.mock.calls).toEqual([
+                    [{ status: "failed" }]
+                ])
+                expect(inc).toHaveBeenCalledTimes(1)
+            }
+        )
 
         it("requeues a bundle whose wallet wait failed, freeing nothing", async () => {
             const send = makeSend()
@@ -2420,6 +2456,55 @@ describe("sendBundleToExecutor failure recovery", () => {
         expect(send.resubmitUserOps).toHaveBeenCalledTimes(2)
         expect(send.requestShutdown).toHaveBeenCalledTimes(1)
     })
+})
+
+describe("replaceTransaction", () => {
+    it.each(SIMULATION_FAILURES)(
+        "requeues every userOp of a failed simulation and frees the wallet once: %s",
+        async (reason) => {
+            const send = makeSend()
+            const userOps = makeUserOps()
+            send.bundle.mockResolvedValueOnce({
+                success: false,
+                reason,
+                rejectedUserOps: [],
+                recoverableOps: userOps
+            } as never)
+            const executor = { address: EXECUTOR }
+
+            await ExecutorManager.prototype.replaceTransaction.call(
+                {
+                    ...send.manager,
+                    metrics: {
+                        replacedTransactions: {
+                            labels: () => ({ inc: vi.fn() })
+                        }
+                    }
+                } as unknown as ExecutorManager,
+                {
+                    blockReceivedTimestamp: 5000,
+                    submittedBundle: {
+                        ...createBundle(),
+                        bundle: makeBundle(userOps),
+                        executor
+                    } as unknown as SubmittedBundleInfo,
+                    networkGasPrice: {
+                        maxFeePerGas: 1n,
+                        maxPriorityFeePerGas: 1n
+                    },
+                    networkBaseFee: 1n,
+                    reason: "stuck"
+                }
+            )
+
+            expect(send.resubmitUserOps.mock.calls).toEqual([
+                [requeueArgs(userOps, reason)]
+            ])
+            expect(send.dropUserOps.mock.calls).toEqual([[ENTRY_POINT, []]])
+            expect(send.markWalletProcessed.mock.calls).toEqual([[executor]])
+            expect(send.trackBundle).not.toHaveBeenCalled()
+        }
+    )
 })
 
 describe("sendBundleToExecutor submission order", () => {

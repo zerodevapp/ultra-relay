@@ -167,7 +167,9 @@ describe("filterOpsAndEstimateGas simulation sender", () => {
 
         const result = await run(config)
 
-        expect(result.status).toBe("all_ops_rejected")
+        if (result.status !== "all_ops_rejected") {
+            throw new Error(`unexpected status ${result.status}`)
+        }
         expect(result.rejectedUserOps[0].userOpHash).toBe(USER_OP_HASH)
         expect(result.rejectedUserOps[0].reason).toContain("AA33")
     })
@@ -176,6 +178,27 @@ describe("filterOpsAndEstimateGas simulation sender", () => {
         const config = { executorPrivateKeys: [] } as unknown as AltoConfig
 
         expect(getEthCallSender({ config })).toBeUndefined()
+    })
+})
+
+// It says nothing about any one userOp, so the result names none as rejected.
+describe("failed simulation", () => {
+    const error = new Error("simulation failed")
+
+    it.each([
+        ["the simulation call", makeConfig(() => Promise.reject(error))],
+        [
+            "the gas estimate",
+            makeConfig(async () => ({ data: encodeResult([]) }), {
+                rpcGasEstimate: true,
+                estimateGas: () => Promise.reject(error)
+            })
+        ]
+    ])("returns only the error when %s fails", async (_, config) => {
+        const result = await run(config)
+
+        expect(result).toStrictEqual({ status: "unhandled_error", error })
+        expect((result as { error: unknown }).error).toBe(error)
     })
 })
 

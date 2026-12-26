@@ -122,6 +122,7 @@ Foundry version, because the version changes the contracts' on-chain addresses.
 | `hasPaymaster` (#619, needed by #782) | also used by the prefund calculation | copied, and used only for the new charge and reserve; the prefund calculation keeps its own check | #619 is not ported |
 | Bid and authorization gas (#543) | left out | counted when `supports-eip2780` is on | The simulation fakes the delegations, so it never sees this gas. The legacy 40,000 is left out, so bids do not change with the flags off |
 | Bid and calldata floor (#543) | ignored | the gas we divide by is never below it, also with `supports-eip7623` alone | The chain charges at least the calldata floor |
+| Failed bundle simulation (#543, #567) | rejects every userOp in the bundle; after an on-chain revert, marks those that are not on chain as failed | puts them back and retries each one alone; after an on-chain revert, only those that are not on chain | A failed simulation is not a verdict on any one userOp (ADR 0006) |
 | Order of the config checks (#781) | #781 has no startup check before the transform (#817 later added two) | our `.superRefine` runs before upstream's `.transform` | EntryPoint 0.9 without code override support must still fail at startup (ADR 0008) |
 | Test harness (#780) | prool and fixed ports | our own process harness and free ports | Our harness has no prool, and several runs may share a machine |
 | Test chain binary (#780) | moves everything to one newer Foundry nightly | a separate `AMSTERDAM_ANVIL_BIN`; the Foundry pin stays | The pinned version also builds the contracts |
@@ -147,6 +148,10 @@ Foundry version, because the version changes the contracts' on-chain addresses.
   authorization. Only one goes on chain.
 - On every relay, the local gas limit can move by a few hundred gas, because its
   calldata now names an executor instead of the utility wallet.
+- On every relay, a bundle whose simulation fails is put back, and each of its
+  userOps is retried alone. Before, all of them were rejected (ADR 0006).
+  `pimlico_sendUserOperationNow` still returns an error when the simulation
+  fails, but the userOp is now queued and can land later.
 
 ## Turning it on
 
@@ -208,6 +213,9 @@ base component for every chain.
 - On EntryPoint 0.6, `simulateHandleOp` runs from the utility wallet, so a
   paymaster that accepts only our executors fails there. Upstream fixed this in
   #817.
+- On EntryPoint 0.9, the bundle simulation still applies the AA95 check, as
+  upstream. The check compares the gas left with the userOp's gas limits, not
+  with what it uses, so it can reject a valid userOp with a very high gas limit.
 - The bid ignores the ordinary calldata cost (4 or 16 gas per byte), as upstream.
 - `pimlico_sendUserOperationNow` does not check `preVerificationGas`.
 - The entry check against `max-gas-per-bundle` does not count authorization gas,

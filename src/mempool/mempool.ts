@@ -72,8 +72,11 @@ export const INFRASTRUCTURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
     // Mempool.process, onBundle hand-off threw
     "bundle_handoff_failed",
     // Executor.bundle send catch: a transport failure or rate limit in the
-    // cause chain (see isSendTransportError)
-    "send_transport_error"
+    // cause chain (see isTransportError)
+    "send_transport_error",
+    // Executor.bundle, the simulation of a lone userOperation failed the same
+    // way
+    "filterops_transport_error"
 ])
 
 // Held userOps make no bundles, so a pass ends at the first successor hold past
