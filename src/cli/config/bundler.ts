@@ -333,6 +333,26 @@ export const gasEstimationArgsSchema = z.object({
     "split-simulation-calls": z.boolean()
 })
 
+export const preVerificationGasArgsSchema = z.object({
+    "transaction-gas-stipend": z.string().transform(BigInt).default("21000"),
+    "calldata-zero-byte-gas": z.string().transform(BigInt).default("4"),
+    "calldata-non-zero-byte-gas": z.string().transform(BigInt).default("16"),
+    "eip7623-floor-per-token-gas": z.string().transform(BigInt).default("10"),
+    "eip7623-tokens-per-nonzero-byte": z
+        .string()
+        .transform(BigInt)
+        .default("4"),
+    "eip7976-floor-per-token-gas": z.string().transform(BigInt).default("16"),
+    "eip7976-floor-per-byte-gas": z.string().transform(BigInt).default("64")
+})
+
+export const glamsterdamArgsSchema = z.object({
+    "glamsterdam-enabled": z.boolean().default(false),
+    "supports-eip7976": z.boolean().default(false),
+    "supports-eip2780": z.boolean().default(false),
+    "supports-eip8037": z.boolean().default(false)
+})
+
 export const mempoolArgsSchema = z.object({
     "restoration-queue-timeout": z
         .number()
@@ -380,6 +400,16 @@ export type IGasEstimationArgsInput = z.input<typeof gasEstimationArgsSchema>
 export type IMempoolArgs = z.infer<typeof mempoolArgsSchema>
 export type IMempoolArgsInput = z.input<typeof mempoolArgsSchema>
 
+export type IPreVerificationGasArgs = z.infer<
+    typeof preVerificationGasArgsSchema
+>
+export type IPreVerificationGasArgsInput = z.input<
+    typeof preVerificationGasArgsSchema
+>
+
+export type IGlamsterdamArgs = z.infer<typeof glamsterdamArgsSchema>
+export type IGlamsterdamArgsInput = z.input<typeof glamsterdamArgsSchema>
+
 export type IOptions = z.infer<typeof optionArgsSchema>
 export type IOptionsInput = z.input<typeof optionArgsSchema>
 
@@ -409,6 +439,10 @@ export function entryPoint09CodeOverrideIssue({
     return `entrypoints includes EntryPoint 0.9 (${entryPoint09}), which requires code-override-support: the real 0.9 EntryPoint rejects calls from the simulation contract without it`
 }
 
+// EIP-8037: tx gas above 2^24 goes into the state gas reservoir, which
+// gasleft() can't see
+const GLAMSTERDAM_SIMULATION_GAS_LIMIT = 16_777_216n
+
 export const optionArgsSchema = z
     .object({
         ...bundlerArgsSchema.shape,
@@ -420,7 +454,9 @@ export const optionArgsSchema = z
         ...gasEstimationArgsSchema.shape,
         ...executorArgsSchema.shape,
         ...mempoolArgsSchema.shape,
-        ...redisArgsSchema.shape
+        ...redisArgsSchema.shape,
+        ...preVerificationGasArgsSchema.shape,
+        ...glamsterdamArgsSchema.shape
     })
     .superRefine((args, ctx) => {
         const issue = entryPoint09CodeOverrideIssue({
@@ -433,5 +469,29 @@ export const optionArgsSchema = z
                 path: ["code-override-support"],
                 message: issue
             })
+        }
+    })
+    // --glamsterdam-enabled turns on every Glamsterdam EIP alto handles.
+    // Each EIP flag can still be set on its own.
+    //
+    // Simulations default to 2^24 gas so state gas is never paid from the
+    // EIP-8037 reservoir. Unsplit, a single call runs simulateHandleOp and the
+    // verification binary searches back to back, which can run out of gas
+    // under that limit, so each phase gets its own call.
+    .transform((args) => {
+        const glamsterdamEnabled = args["glamsterdam-enabled"]
+
+        return {
+            ...args,
+            "supports-eip7976": args["supports-eip7976"] || glamsterdamEnabled,
+            "supports-eip2780": args["supports-eip2780"] || glamsterdamEnabled,
+            "supports-eip8037": args["supports-eip8037"] || glamsterdamEnabled,
+            "fixed-gas-limit-for-estimation":
+                args["fixed-gas-limit-for-estimation"] ??
+                (glamsterdamEnabled
+                    ? GLAMSTERDAM_SIMULATION_GAS_LIMIT
+                    : undefined),
+            "split-simulation-calls":
+                args["split-simulation-calls"] || glamsterdamEnabled
         }
     })

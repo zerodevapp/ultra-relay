@@ -8,8 +8,11 @@ import {
 } from "@alto/types"
 import {
     type Logger,
+    hasPaymaster,
     isVersion06,
     isVersion07,
+    maxBigInt,
+    scaleBigIntByPercent,
     toPackedUserOp
 } from "@alto/utils"
 import * as sentry from "@sentry/node"
@@ -23,7 +26,168 @@ import {
 } from "viem"
 import type { SignedAuthorizationList } from "viem"
 import type { AltoConfig } from "../createConfig"
-import { getEip7702AuthAddress } from "../utils/eip7702"
+import { EIP2780_MAX_AUTH_GAS, getEip7702AuthAddress } from "../utils/eip7702"
+import { EIP8037_NEW_SLOT_STATE_GAS } from "../utils/eip8037"
+
+// Gas the bundle's EIP-7702 authorizations cost on top of running its
+// userOperations. This is the bundle's worst case; the quote's
+// getEip7702Overhead has one userOperation's exact cost.
+// diverges from upstream #776: upstream has this inline in getBundleGasLimit.
+// The entry check and packing need it too, see ADR 0009
+export const getEip7702AuthGas = ({
+    config,
+    userOps
+}: {
+    config: AltoConfig
+    userOps: UserOperation[]
+}): bigint => {
+    const authCount = getAuthorizationListFromUserOps(userOps)?.length ?? 0
+    // Under EIP-2780, state at inclusion time is unknown here, so assume
+    // each authority is a new account without a delegation indicator
+    const perAuthGas = config.supportsEip2780 ? EIP2780_MAX_AUTH_GAS : 40_000n
+
+    return BigInt(authCount) * perAuthGas
+}
+
+// Gas for the EntryPoint's refunds of unused prefund. Under EIP-8037 a refund
+// into an empty deposit creates the slot, after the userOperation's gas cost is
+// fixed. We do not read the deposits, so this is the bundle's worst case. A
+// paymaster's deposit already exists, and without a maxFeePerGas there is no
+// prefund.
+// diverges from upstream #782: upstream bills this gas but does not reserve it,
+// so a userOperation with tight gas limits runs out of gas on every attempt,
+// see ADR 0009
+export const getRefundReserveGas = ({
+    config,
+    userOps
+}: {
+    config: AltoConfig
+    userOps: UserOperation[]
+}): bigint => {
+    if (!config.supportsEip8037) {
+        return 0n
+    }
+
+    const refundCount = userOps.filter(
+        (userOp) => userOp.maxFeePerGas > 0n && !hasPaymaster(userOp)
+    ).length
+
+    return BigInt(refundCount) * EIP8037_NEW_SLOT_STATE_GAS
+}
+
+// EIP-7623 / EIP-7976: the least gas the chain charges for this handleOps
+// calldata. A gasLimit below the calldata floor is invalid. Zero when the chain
+// supports neither.
+export const getCalldataFloorGas = ({
+    config,
+    userOps,
+    beneficiary,
+    calldata
+}: {
+    config: AltoConfig
+    userOps: UserOperation[]
+    beneficiary: Address
+    calldata?: Hex // The handleOps calldata of userOps, when already encoded
+}): bigint => {
+    // Return before encoding: packing calls this for every candidate
+    // userOperation.
+    if (!(config.supportsEip7623 || config.supportsEip7976)) {
+        return 0n
+    }
+
+    const bytes = toBytes(
+        calldata ?? encodeHandleOpsCalldata({ userOps, beneficiary })
+    )
+
+    if (config.supportsEip7976) {
+        return (
+            config.transactionGasStipend +
+            BigInt(bytes.length) * config.eip7976FloorPerByteGas
+        )
+    }
+
+    const nonZeroBytes = BigInt(bytes.filter((byte) => byte !== 0).length)
+    const zeroBytes = BigInt(bytes.length) - nonZeroBytes
+    const tokens = zeroBytes + nonZeroBytes * config.eip7623TokensPerNonzeroByte
+
+    return (
+        config.transactionGasStipend + tokens * config.eip7623FloorPerTokenGas
+    )
+}
+
+// Our local gas estimate for a bundle, before chain-specific overhead and the
+// executor's multiplier and rounding.
+// diverges from upstream #775: upstream has this inline in getBundleGasLimit.
+// The entry check and packing need the same number, because the bundle caps rely
+// on them predicting the submitted limit (ADR 0001), see ADR 0009
+export const getLocalBundleGasLimit = ({
+    config,
+    userOps,
+    beneficiary,
+    aa95GasFloor,
+    calldata
+}: {
+    config: AltoConfig
+    userOps: UserOperation[]
+    beneficiary: Address
+    // Pass it when already known, to skip encoding every userOperation
+    aa95GasFloor?: bigint
+    calldata?: Hex // The handleOps calldata of userOps, when already encoded
+}): bigint => {
+    const executionGas =
+        (aa95GasFloor ?? calculateAA95GasFloor({ userOps, beneficiary })) +
+        getEip7702AuthGas({ config, userOps }) +
+        getRefundReserveGas({ config, userOps })
+
+    // Add 5% safety margin to local estimates.
+    // diverges from upstream #725: upstream scales by executorGasMultiplier
+    // here. Our executor still applies that when it sends, see ADR 0009
+    return scaleBigIntByPercent(
+        maxBigInt(
+            executionGas,
+            getCalldataFloorGas({ config, userOps, beneficiary, calldata })
+        ),
+        105n
+    )
+}
+
+export const getBundleGasLimit = async ({
+    config,
+    userOps,
+    entryPoint,
+    executorAddress
+}: {
+    config: AltoConfig
+    userOps: UserOperation[]
+    entryPoint: Address
+    executorAddress: Address
+}): Promise<bigint> => {
+    const { rpcGasEstimate, publicClient } = config
+
+    // On some chains we can't rely on local calculations and have to estimate the gasLimit from RPC
+    if (rpcGasEstimate) {
+        // For 7702 userOps, we need to include the authorizationList so the RPC
+        // can properly simulate with the delegated code in place
+        const authorizationList = getAuthorizationListFromUserOps(userOps)
+
+        return await publicClient.estimateGas({
+            to: entryPoint,
+            account: executorAddress,
+            data: encodeHandleOpsCalldata({
+                userOps,
+                beneficiary: executorAddress
+            }),
+            // diverges from upstream #676: no key when there is none, see ADR 0009
+            ...(authorizationList ? { authorizationList } : {})
+        })
+    }
+
+    return getLocalBundleGasLimit({
+        config,
+        userOps,
+        beneficiary: executorAddress
+    })
+}
 
 export const isTransactionUnderpricedError = (e: BaseError) => {
     const transactionUnderPriceError = e.walk((e: any) =>
@@ -149,13 +313,13 @@ export const encodeHandleOpsCalldata = ({
     })
 }
 
-export const getAuthorizationList = (
-    userOpInfos: UserOpInfo[]
+export const getAuthorizationListFromUserOps = (
+    userOps: UserOperation[]
 ): SignedAuthorizationList | undefined => {
     const authMap = new Map<Address, SignedAuthorizationList[number]>()
 
     // Deduplicate EIP-7702 auths if userOp.sender has multiple same eip7702Auth fields.
-    for (const { userOp } of userOpInfos) {
+    for (const userOp of userOps) {
         const { eip7702Auth, sender } = userOp
         if (eip7702Auth && !authMap.has(sender)) {
             authMap.set(sender, {
@@ -173,6 +337,11 @@ export const getAuthorizationList = (
     const authList = Array.from(authMap.values()) as SignedAuthorizationList
     return authList.length > 0 ? authList : undefined
 }
+
+export const getAuthorizationList = (
+    userOpInfos: UserOpInfo[]
+): SignedAuthorizationList | undefined =>
+    getAuthorizationListFromUserOps(userOpInfos.map(({ userOp }) => userOp))
 
 export async function flushStuckTransaction({
     config,

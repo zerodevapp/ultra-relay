@@ -6,9 +6,11 @@ import type {
     IDebugArgsInput,
     IExecutorArgsInput,
     IGasEstimationArgsInput,
+    IGlamsterdamArgsInput,
     ILogArgsInput,
     IMempoolArgsInput,
     IOptionsInput,
+    IPreVerificationGasArgsInput,
     IRedisArgsInput,
     IRpcArgsInput,
     IServerArgsInput
@@ -343,6 +345,85 @@ export const gasEstimationOptions: CliCommandOptions<IGasEstimationArgsInput> =
             default: false
         }
     }
+
+export const preVerificationGasOptions: CliCommandOptions<IPreVerificationGasArgsInput> =
+    {
+        "transaction-gas-stipend": {
+            description: "Intrinsic gas cost for a transaction",
+            type: "string",
+            require: false,
+            default: "21000"
+        },
+        "calldata-zero-byte-gas": {
+            description: "Gas cost per zero byte of calldata",
+            type: "string",
+            require: false,
+            default: "4"
+        },
+        "calldata-non-zero-byte-gas": {
+            description: "Gas cost per non-zero byte of calldata",
+            type: "string",
+            require: false,
+            default: "16"
+        },
+        "eip7623-floor-per-token-gas": {
+            description: "EIP-7623 floor gas cost per token",
+            type: "string",
+            require: false,
+            default: "10"
+        },
+        "eip7623-tokens-per-nonzero-byte": {
+            description:
+                "Number of tokens counted per non-zero byte for EIP-7623",
+            type: "string",
+            require: false,
+            default: "4"
+        },
+        "eip7976-floor-per-token-gas": {
+            description: "EIP-7976 floor gas cost per token",
+            type: "string",
+            require: false,
+            default: "16"
+        },
+        "eip7976-floor-per-byte-gas": {
+            description:
+                "EIP-7976 floor gas cost per calldata byte, used for the bundle gasLimit",
+            type: "string",
+            require: false,
+            default: "64"
+        }
+    }
+
+export const glamsterdamOptions: CliCommandOptions<IGlamsterdamArgsInput> = {
+    "glamsterdam-enabled": {
+        description:
+            "Whether the chain has activated Glamsterdam. Enables --supports-eip7976, --supports-eip2780 and --supports-eip8037, enables --split-simulation-calls and defaults --fixed-gas-limit-for-estimation to 16777216",
+        type: "boolean",
+        require: false,
+        default: false
+    },
+    "supports-eip7976": {
+        description:
+            "Whether the chain supports EIP-7976 (Increase calldata floor cost to 64 gas per byte)",
+        type: "boolean",
+        require: false,
+        default: false
+    },
+    "supports-eip2780": {
+        description:
+            "Whether the chain supports EIP-2780 (Resource-based intrinsic transaction gas, prices EIP-7702 authorizations with EIP-8037 state gas)",
+        type: "boolean",
+        require: false,
+        default: false
+    },
+    "supports-eip8037": {
+        description:
+            "Whether the chain supports EIP-8037 (State creation gas cost increase)",
+        type: "boolean",
+        require: false,
+        default: false
+    }
+}
 
 export const executorOptions: CliCommandOptions<IExecutorArgsInput> = {
     "resubmit-stuck-timeout": {

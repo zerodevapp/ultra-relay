@@ -44,5 +44,23 @@ jobs:
       - name: Install test dependencies
         run: pnpm install
 
+      # The Glamsterdam tests need a newer Anvil than the pin above: under the
+      # Amsterdam gas rules, v1.9.0 estimates too little gas for EIP-7702
+      # authorizations. Take only anvil from the newer release: the Foundry
+      # version changes the contracts' metadata, and so their on-chain addresses,
+      # so v1.11.0 must not build contracts.
+      - name: Download Anvil for the Glamsterdam tests
+        env:
+          FOUNDRY_VERSION: v1.11.0
+          SHA256: efd0d8fedb6d8d07c33a66ce3743fe146b63d5f7f673f3e5b77538a0e9088b99
+        run: |
+          archive="$RUNNER_TEMP/foundry.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/foundry-rs/foundry/releases/download/$FOUNDRY_VERSION/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/amsterdam-anvil"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/amsterdam-anvil" anvil
+          echo "AMSTERDAM_ANVIL_BIN=$RUNNER_TEMP/amsterdam-anvil/anvil" >> "$GITHUB_ENV"
+
       - name: Start tests
         run: pnpm run test:ci

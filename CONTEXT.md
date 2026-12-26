@@ -45,6 +45,15 @@ and the relay pays the gas of the transaction that includes it. In plain terms,
 bundler-paid. Whether it also names a paymaster does not change what it is.
 Avoid: **sponsored** (a paymaster sponsors; that is a different payer).
 
+### Authorization gas
+The gas a chain charges for the EIP-7702 authorizations a bundle transaction
+carries, on top of running its user operations. Since the Glamsterdam fork it
+depends on whether the account already exists and is already delegated.
+
+### Calldata floor
+The least gas a chain charges a transaction for the size of its calldata,
+however little it executes. Avoid: **floor** on its own.
+
 ### Mempool stages
 The lifecycle stages of an accepted user operation. **Outstanding**: accepted
 and waiting to be picked for a bundle. **Processing**: picked for a bundle

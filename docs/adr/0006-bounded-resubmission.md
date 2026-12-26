@@ -47,9 +47,12 @@ failure.
 | `recoverFailedSend`, no wallet acquired | `wallet_acquisition_failed` | no |
 | `Executor.bundle` result | `insufficient_funds` | no |
 | `Executor.bundle` result, send catch | `send_transport_error` | no |
+| `Executor.bundle` result, a lone user operation's simulation failed with a transport error | `filterops_transport_error` | no |
 | `rotateStuckBundle`, detach write failed | `stuck_bundle_detach_failed` | no |
 | `Mempool.process`, `onBundle` threw | `bundle_handoff_failed` | no |
 | `processRevertedBundle` | `sibling_op_reverted` | yes |
+| `processRevertedBundle`, the re-simulation failed, for any cause (only user operations that are not on chain) | `filterops_unhandled_error` | yes |
+| `Executor.bundle` result, the simulation failed in any other way | `filterops_unhandled_error` | yes |
 | `Executor.bundle` result | `generic_error` (execution rejections, and any other send error) | yes |
 | `Executor.bundle` result | `oversized_bundle` | yes |
 | `recoverFailedSend`, wallet acquired | `send_bundle_unexpected_error` | yes |
@@ -74,6 +77,38 @@ a deterministic rejection is still bounded.
 
 `oversized_bundle` counts, because isolation re-packs the user operation and a
 lone user operation over the cap is already dropped.
+
+A failed bundle simulation is not a verdict on any user operation. The
+simulation is one call for the whole bundle. When that call fails, we do not
+know which user operation caused it, or whether any did. Upstream (#543) rejects
+them all, and so did we, which dropped valid user operations for good. Now they
+all go back to outstanding. The failure of a larger bundle counts even when our
+own node caused it, because the count is what isolates the user operations (D2).
+Without it, the same bundle would form and fail again. A bundle of one has
+nothing left to isolate, so an outage of our node must not use up its attempts:
+a failure that `send_transport_error` would match does not count.
+
+After an on-chain revert, a failed re-simulation is handled in the same spirit,
+with two differences. A bundle can revert because its user operations already
+landed in another transaction, so we first look on chain, once for each user
+operation and without waiting for more blocks. One that landed gets its usual
+`included` status and is not resubmitted. Without that look, a landed user
+operation at the limit would end as `rejected`. That can still happen when the
+look-up itself fails, or when the node serves its logs late: the user operation
+is then resubmitted, and the limit applies. And the failure always counts, also
+for a lone user operation, because we paid for the revert and the number of paid
+reverts must stay bounded. Upstream (#567) marks every user operation that is
+not on chain as failed.
+
+The reason is upstream's name for a failed simulation. `filterops_failed`, also
+upstream's, means that the simulation worked and rejected every user operation.
+Those are still dropped at once and not resubmitted.
+`filterops_transport_error` is fork-only.
+
+Trade-off accepted: a lone user operation whose simulation always fails with a
+transport error is retried without limit, as with `send_transport_error`. That
+includes a provider that answers a real failure with a 5xx. It burns no gas, but
+each attempt holds an executor wallet while the simulation runs.
 
 ### D2. Isolation, plus a successor hold
 
@@ -193,7 +228,8 @@ windows escapes the hold:
   a few milliseconds before it enters submitted.
 - (b) After an on-chain revert, `processRevertedBundle` removes the bundle's
   user operations from submitted before its re-simulation (100 ms or more).
-  They return to outstanding only after that. This matters only right after the
+  They return to outstanding only after that, and after the look on chain when
+  the re-simulation failed (D1). This matters only right after the
   predecessor's own bundle reverted. Closing it would mean reworking how
   reverted bundles release their user operations.
 - (c) A held user operation is in no store for the rest of its pass (a popped
@@ -243,6 +279,12 @@ is always a wallet this pod can send from: the sender manager trims the list to
 file (the CLI flag is required and its comma-separated form needs at least one
 key); the bundler logs a warning at startup in that case, because no bundle
 can be sent and simulation would run without a sender.
+
+The RPC gas estimate (`rpc-gas-estimate`) uses the same sender and names it as
+beneficiary, for the same reason: a paymaster that accepts only the executors
+reverts an estimate sent from the utility wallet, which fails the whole
+bundle. With no executor key it falls back to the utility wallet. This mirrors
+upstream Alto 2fef849b.
 
 ### M2. The counter: mirror upstream
 
@@ -300,7 +342,7 @@ label. The drop emits the existing `dropped` event and the client status
 | Drop reason string | `max resubmits reached` | mirrored | |
 | Drop counter | generic, in `dropUserOps` | mirrored | |
 | Flag default | unset (unlimited) | 7 | ZER-1010 asks for a bound; above a full stuck-bundle cycle |
-| Failures counted | every reason | all but infrastructure failures | valid user operations must survive our own outage |
+| Failures counted | every reason | all but infrastructure failures; a failed simulation can count even when our node caused it (D1) | valid user operations must survive our own outage |
 | Isolation | none | retried user operations go alone | one bad user operation must not fail its bundle-mates |
 | Successor hold | none | every nonce sequence above 0 | isolation would otherwise cause `AA25` drops |
 | Isolation at the budget | none | one extra bundle per pass for an isolated carry | a single-wallet relay would never send it |
@@ -317,7 +359,8 @@ attempt count, so the limit acts earlier than 7 tries.
   7 >= 7 and drops. Dropped at the fourth on-chain revert.
 - **Send rejected every time (`generic_error`, no successful send):** 0, 1, …,
   6, then the eighth rejection sees 7 >= 7 and drops. Dropped at the eighth
-  rejection. Transport failures and rate limits never count.
+  rejection. Transport failures and rate limits do not count, except in a
+  failed simulation as D1 describes.
 - **Stuck, then replaced:** a full stuck-bundle cycle (send, 4 fee bumps,
   rotation send) reaches 6. The first counted failure after it re-adds at 7
   and the user operation gets one isolated retry; a second counted failure
@@ -361,6 +404,14 @@ sum by (instance) (rate(ultra_relay_user_operations_dropped_total{reason="max re
   predates this change. Follow-up: an age limit, and an alert such as
   `sum by (instance) (rate(ultra_relay_user_operations_resubmitted_total{reason="insufficient_funds"}[5m])) > 0`
   sustained for several minutes.
+- **A failed replacement frees the wallet while the old transaction may still
+  land.** When the simulation fails on the replacement path, the user operations
+  are put back and the wallet is freed, but the transaction we wanted to replace
+  is still pending. The EntryPoint nonce prevents a second execution.
+  `generic_error` and `send_transport_error` already behave this way. A bundle
+  there may already have used its attempts on fee bumps, so a failed simulation
+  can still drop its user operations at the resubmit limit. The same goes for a
+  rotated bundle, which is sent again with the attempts it already has.
 - **Bound wallet waiters across ticks.** Isolation increases the bundle count
   while wallets are busy, so waiters for a wallet can pile up across ticks.
 - **A resend after a cap drop gets a fresh budget.** By design, as upstream: a

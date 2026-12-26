@@ -1,11 +1,14 @@
+import { Mempool, Monitor } from "@alto/mempool"
 import type { ReceiptCache } from "@alto/receiptCache"
+import { createMempoolStore } from "@alto/store"
 import type {
+    InterfaceValidator,
     SubmittedBundleInfo,
     UserOpInfo,
     UserOperation06,
     UserOperationReceipt
 } from "@alto/types"
-import type { Hex } from "viem"
+import { CallExecutionError, type Hex, TimeoutError } from "viem"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { BundleManager } from "./bundleManager"
 import { filterOpsAndEstimateGas } from "./filterOpsAndEstimateGas"
@@ -711,5 +714,192 @@ describe("BundleManager.processRevertedBundle", () => {
         expect(
             resubmitUserOps.mock.calls[0][0].userOps[0].submissionAttempts
         ).toBe(1)
+    })
+
+    describe("when the re-simulation fails", () => {
+        const PREVIOUS_TX = hash(200)
+        const OTHER_BUNDLER_TX = hash(201)
+
+        // Runs the real on-chain look-up. The chain has no userOps, except
+        // those that a test caches a receipt for.
+        const createLookupHarness = ({
+            getLogs = async () => []
+        }: { getLogs?: () => Promise<never[]> } = {}) => {
+            const h = createHarness()
+            h.setUserOpStatus.mockResolvedValue(undefined)
+            const mocks = {
+                getLogs: vi.fn(getLogs),
+                resubmitUserOps: vi.fn().mockResolvedValue(undefined),
+                emitFailedOnChain: vi.fn(),
+                emitFrontranOnChain: vi.fn()
+            }
+            const { config, mempool, eventManager } =
+                h.bundleManager as unknown as Record<string, object>
+            Object.assign(config, {
+                publicClient: { getLogs: mocks.getLogs },
+                entrypoints: [ENTRY_POINT],
+                maxBlockWaitCount: 2,
+                blockTime: 1
+            })
+            Object.assign(mempool, { resubmitUserOps: mocks.resubmitUserOps })
+            Object.assign(eventManager, {
+                emitFailedOnChain: mocks.emitFailedOnChain,
+                emitFrontranOnChain: mocks.emitFrontranOnChain,
+                emitDropped: vi.fn()
+            })
+
+            const land = async (
+                { userOpHash }: UserOpInfo,
+                transactionHash: Hex
+            ) => {
+                const userOpReceipt = makeReceipt(userOpHash)
+                await h.realCacheSet(userOpHash, {
+                    ...userOpReceipt,
+                    receipt: { ...userOpReceipt.receipt, transactionHash }
+                })
+            }
+
+            const revertBundle = async (
+                userOps: UserOpInfo[],
+                error: unknown = new Error("simulation failed")
+            ) => {
+                vi.mocked(filterOpsAndEstimateGas).mockResolvedValueOnce({
+                    status: "unhandled_error",
+                    error
+                })
+                await h.bundleManager.processRevertedBundle({
+                    submittedBundle: {
+                        ...makeSubmittedBundle(userOps),
+                        previousTransactionHashes: [PREVIOUS_TX]
+                    },
+                    blockReceivedTimestamp: 5000,
+                    bundleReceipt: {
+                        status: "reverted",
+                        transactionHash: TX,
+                        blockNumber: 2n
+                    } as unknown as BundleStatus<"reverted">,
+                    block: { baseFeePerGas: 1n } as never
+                })
+                await flush()
+            }
+
+            return { ...h, ...mocks, config, eventManager, land, revertBundle }
+        }
+
+        const requeued = (userOps: UserOpInfo[]) => [
+            [
+                {
+                    userOps,
+                    entryPoint: ENTRY_POINT,
+                    reason: "filterops_unhandled_error"
+                }
+            ]
+        ]
+
+        // Counted for any cause: we paid for the revert, so it must stay
+        // bounded.
+        it.each([
+            ["an error from the node", new Error("simulation failed")],
+            [
+                "a timeout",
+                new CallExecutionError(
+                    new TimeoutError({ url: "http://node", body: {} }),
+                    {}
+                )
+            ]
+        ])(
+            "resubmits every userOp as filterops_unhandled_error after one look on chain: %s",
+            async (_, error) => {
+                const h = createLookupHarness()
+                const userOps = [makeUserOpInfo(1), makeUserOpInfo(2)]
+
+                await h.revertBundle(userOps, error)
+
+                expect(h.resubmitUserOps.mock.calls).toEqual(requeued(userOps))
+                expect(h.getLogs).toHaveBeenCalledTimes(userOps.length)
+                expect(h.setUserOpStatus).not.toHaveBeenCalled()
+                expect(h.emitFailedOnChain).not.toHaveBeenCalled()
+            }
+        )
+
+        it("resubmits only the userOps that are not on chain", async () => {
+            const h = createLookupHarness()
+            const [frontran, landed, missing] = [1, 2, 3].map(makeUserOpInfo)
+            await h.land(frontran, OTHER_BUNDLER_TX)
+            await h.land(landed, PREVIOUS_TX)
+
+            await h.revertBundle([frontran, landed, missing])
+
+            expect(h.resubmitUserOps.mock.calls).toEqual(requeued([missing]))
+            expect(h.setUserOpStatus.mock.calls).toEqual([
+                [
+                    frontran.userOpHash,
+                    { status: "included", transactionHash: OTHER_BUNDLER_TX }
+                ],
+                [
+                    landed.userOpHash,
+                    { status: "included", transactionHash: PREVIOUS_TX }
+                ]
+            ])
+            expect(h.emitFrontranOnChain).toHaveBeenCalledTimes(1)
+            expect(h.emitIncludedOnChain).toHaveBeenCalledTimes(1)
+            expect(h.emitFailedOnChain).not.toHaveBeenCalled()
+        })
+
+        it("resubmits a userOp whose look-up fails", async () => {
+            const h = createLookupHarness({
+                getLogs: () => Promise.reject(new Error("node down"))
+            })
+            const userOps = [makeUserOpInfo(1), makeUserOpInfo(2)]
+
+            await h.revertBundle(userOps)
+
+            expect(h.getLogs).toHaveBeenCalledTimes(userOps.length)
+            expect(h.resubmitUserOps.mock.calls).toEqual(requeued(userOps))
+            expect(h.setUserOpStatus).not.toHaveBeenCalled()
+            expect(h.emitFailedOnChain).not.toHaveBeenCalled()
+        })
+
+        // Through the real mempool, which drops userOps at the limit.
+        it("ends a landed userOp at the resubmit limit as included, not rejected", async () => {
+            const h = createLookupHarness()
+            const config = {
+                ...h.config,
+                maxResubmits: 7
+            } as unknown as Deps["config"]
+            const count = { labels: () => ({ inc: vi.fn(), dec: vi.fn() }) }
+            const metrics = {
+                userOperationsInMempool: count,
+                userOperationsResubmitted: count,
+                userOperationsDropped: count
+            } as unknown as Deps["metrics"]
+            const monitor = new Monitor({ config })
+            const mempool = new Mempool({
+                config,
+                metrics,
+                monitor,
+                reputationManager: {} as unknown as Deps["reputationManager"],
+                validator: {} as unknown as InterfaceValidator,
+                store: createMempoolStore({ config, metrics }),
+                eventManager: h.eventManager as unknown as Deps["eventManager"]
+            })
+            Object.assign(h.bundleManager, { mempool, monitor })
+            const [landed, missing] = [1, 2].map((n) => ({
+                ...makeUserOpInfo(n),
+                submissionAttempts: 7
+            }))
+            await h.land(landed, OTHER_BUNDLER_TX)
+
+            await h.revertBundle([landed, missing])
+
+            expect(await monitor.getUserOpStatus(landed.userOpHash)).toEqual({
+                status: "included",
+                transactionHash: OTHER_BUNDLER_TX
+            })
+            // The limit does drop a userOp that is not on chain.
+            expect(
+                await monitor.getUserOpStatus(missing.userOpHash)
+            ).toMatchObject({ status: "rejected" })
+        })
     })
 })

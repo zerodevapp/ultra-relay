@@ -26,6 +26,7 @@
         "tests/userOpHashing.test.ts",
         "tests/entryPointDepositSlot.test.ts",
         "tests/preDeploySimulations.test.ts",
+        "tests/bundleSimulationFailure.test.ts",
     ],
     //"files": ["./hardhat.config.ts"],
     "ts-node": {

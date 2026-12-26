@@ -33,6 +33,25 @@ not load developer dotenv files or inherit credentials, remote storage settings,
 or telemetry configuration into the child processes. Docker Compose is not
 required for these commands.
 
+## Glamsterdam tests
+
+The `glamsterdam_*` tests start a second Anvil with the gas rules of the
+Glamsterdam fork, and their own relays on it. That needs Foundry v1.11.0: v1.5.1
+does not have those rules, and v1.9.0 estimates too little gas for EIP-7702
+authorizations. Download the release into a directory of its own and point the
+tests at its `anvil`:
+
+```sh
+export AMSTERDAM_ANVIL_BIN=/path/to/foundry-v1.11.0/anvil
+pnpm --filter e2e exec vitest run tests/glamsterdam_
+```
+
+Without the variable the tests use the `anvil` on your `PATH`. If that one is
+too old, they fail and say so; they are never skipped.
+
+Do not upgrade your main Foundry for this. It builds the simulation contracts,
+and its version changes their metadata, and so their on-chain addresses.
+
 ## Boosted gas accounting
 
 `boosted-accounting.test.ts` exercises both `boost_sendUserOperation` and the

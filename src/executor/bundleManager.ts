@@ -188,6 +188,40 @@ export class BundleManager {
                 networkBaseFee
             })
 
+            const bundlerTxs = [
+                submittedBundle.transactionHash,
+                ...submittedBundle.previousTransactionHashes
+            ]
+
+            // A failed simulation says nothing about any one userOperation, so
+            // resubmit all that are not on chain yet. This always counts, even
+            // when our node is down: we paid for the revert, so retries must
+            // stay bounded.
+            // diverges from upstream #567: upstream marks every userOperation
+            // that is not on chain as failed, see ADR 0006
+            if (filterOpsResult.status === "unhandled_error") {
+                const statuses = await Promise.all(
+                    bundle.userOps.map((userOpInfo) =>
+                        this.getUserOpStatus({
+                            userOpInfo,
+                            entryPoint: bundle.entryPoint,
+                            bundlerTxs,
+                            blockReceivedTimestamp,
+                            // Look once, without waiting for more blocks.
+                            blockWaitCount: this.config.maxBlockWaitCount
+                        })
+                    )
+                )
+                await this.mempool.resubmitUserOps({
+                    userOps: bundle.userOps.filter(
+                        (_, index) => statuses[index] === "not_found"
+                    ),
+                    entryPoint: bundle.entryPoint,
+                    reason: "filterops_unhandled_error"
+                })
+                return
+            }
+
             // Resubmit any userOps that we can recover
             if (filterOpsResult.status === "success") {
                 const { userOpsToBundle } = filterOpsResult
@@ -207,10 +241,7 @@ export class BundleManager {
                 const status = await this.getUserOpStatus({
                     userOpInfo,
                     entryPoint: submittedBundle.bundle.entryPoint,
-                    bundlerTxs: [
-                        submittedBundle.transactionHash,
-                        ...submittedBundle.previousTransactionHashes
-                    ],
+                    bundlerTxs,
                     blockReceivedTimestamp
                 })
 

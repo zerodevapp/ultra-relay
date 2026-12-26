@@ -14,11 +14,10 @@ import {
 import type { Metrics } from "@alto/utils"
 import {
     getAddressFromInitCodeOrPaymasterAndData,
-    getSerializedHandleOpsTx,
     getUserOpHash,
     scaleBigIntByPercent
 } from "@alto/utils"
-import { type Hex, getAddress, size, toHex } from "viem"
+import { type Hex, encodeFunctionData, getAddress, size, toHex } from "viem"
 import {
     type Mock,
     type MockInstance,
@@ -31,7 +30,14 @@ import {
 } from "vitest"
 import type { AltoConfig } from "../createConfig"
 import { bundleByteThreshold, getBundleCaps } from "../executor/bundleCaps"
-import { calculateAA95GasFloor } from "../executor/utils"
+import {
+    calculateAA95GasFloor,
+    getBundleGasLimit,
+    getLocalBundleGasLimit
+} from "../executor/utils"
+import { getSerializedHandleOpsTx } from "../rpc/estimation/preVerificationGas"
+import { addToMempoolIfValid } from "../rpc/methods/eth_sendUserOperation"
+import type { RpcHandler } from "../rpc/rpcHandler"
 import {
     INFRASTRUCTURE_FAILURE_REASONS,
     MAX_RESUBMITS_REASON,
@@ -53,6 +59,12 @@ import {
 // building the transport.
 vi.hoisted(() => {
     process.env.BETTER_STACK_TOKEN = ""
+})
+
+// Spied so a test can count how often a bundle's calldata is encoded.
+vi.mock("viem", async (importOriginal) => {
+    const viem = await importOriginal<typeof import("viem")>()
+    return { ...viem, encodeFunctionData: vi.fn(viem.encodeFunctionData) }
 })
 
 const ENTRY_POINT_V06 = "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789" as Address
@@ -170,6 +182,17 @@ const makeConfig = (overrides: Record<string, unknown> = {}) =>
         mempoolMaxParallelOps: 10,
         mempoolMaxQueuedOps: 10,
         utilityPrivateKey: { address: BENEFICIARY },
+        supportsEip7623: false,
+        supportsEip7976: false,
+        supportsEip2780: false,
+        supportsEip8037: false,
+        transactionGasStipend: 21_000n,
+        calldataZeroByteGas: 4n,
+        calldataNonZeroByteGas: 16n,
+        eip7623FloorPerTokenGas: 10n,
+        eip7623TokensPerNonzeroByte: 4n,
+        eip7976FloorPerTokenGas: 16n,
+        eip7976FloorPerByteGas: 64n,
         publicClient: {},
         getLogger: () => silentLogger,
         ...overrides
@@ -1950,6 +1973,305 @@ describe("Mempool.getBundles", () => {
                 byteThreshold: 106_167
             })
         })
+
+        // 105% of 26,952,048 (the four userOps) + 235,606 is 28,547,036.
+        it.each([
+            { maxGasPerBundle: 28_547_035n, expected: [[1, 2, 3], [4]] },
+            { maxGasPerBundle: 28_547_036n, expected: [[1, 2, 3, 4]] }
+        ])(
+            "reserves 235,606 gas for the authorization under EIP-2780 at ceiling $maxGasPerBundle",
+            async ({ maxGasPerBundle, expected }) => {
+                const { mempool } = await harnessSeededWith(
+                    [
+                        ...[1, 2, 3].map((id) => makeUserOpInfoV06(id)),
+                        makeUserOpInfoV06(4, { eip7702Auth })
+                    ],
+                    makeConfig({ maxGasPerBundle, supportsEip2780: true })
+                )
+
+                const bundles = await mempool.getBundles()
+
+                expect(bundleIds(bundles)).toEqual(expected)
+            }
+        )
+
+        // Only one authorization per sender goes on chain.
+        it.each([
+            { supportsEip2780: false, authGas: 40_000n },
+            { supportsEip2780: true, authGas: 235_606n }
+        ])(
+            "packs two 7702 userOps from one sender as one authorization of $authGas gas",
+            async ({ supportsEip2780, authGas }) => {
+                const sameSenderOps = () =>
+                    [1, 2].map((id) =>
+                        makeUserOpInfoV06(id, {
+                            sender: senderOf(1),
+                            nonce: BigInt(id - 1),
+                            eip7702Auth
+                        })
+                    )
+                const ceiling = scaleBigIntByPercent(
+                    calculateAA95GasFloor({
+                        userOps: sameSenderOps().map(({ userOp }) => userOp),
+                        beneficiary: BENEFICIARY
+                    }) + authGas,
+                    105n
+                )
+                const pack = async (maxGasPerBundle: bigint) => {
+                    const { mempool } = await harnessSeededWith(
+                        sameSenderOps(),
+                        makeConfig({ maxGasPerBundle, supportsEip2780 })
+                    )
+                    return bundleIds(await mempool.getBundles())
+                }
+
+                expect(await pack(ceiling)).toEqual([[1, 2]])
+                expect(await pack(ceiling - 1n)).toEqual([[1]])
+            }
+        )
+
+        // ADR 0001: the caps only work if packing and the entry check predict
+        // the gas limit we submit.
+        it.each([
+            { name: "every flag off", flags: {} },
+            { name: "EIP-2780", flags: { supportsEip2780: true } }
+        ])(
+            "the entry check, packing and the submitted limit agree with $name",
+            async ({ flags }) => {
+                // Over Arbitrum's 32M gas cap, so the entry check and packing
+                // both report the number they compare with it.
+                const userOpInfo = makeUserOpInfoV06(1, {
+                    callGasLimit: 40_000_000n,
+                    eip7702Auth
+                })
+                const { userOp } = userOpInfo
+                const config = makeConfig({
+                    ...flags,
+                    utilityWalletAddress: BENEFICIARY
+                })
+
+                const submitted = await getBundleGasLimit({
+                    config,
+                    userOps: [userOp],
+                    entryPoint: ENTRY_POINT_V06,
+                    executorAddress: BENEFICIARY
+                })
+
+                await expect(
+                    addToMempoolIfValid({
+                        rpcHandler: {
+                            config,
+                            logger: silentLogger,
+                            ensureEntryPointIsSupported: vi.fn(),
+                            validateUserOpFields: () => [true, ""],
+                            eventManager: { emitFailedValidation: vi.fn() }
+                        } as unknown as RpcHandler,
+                        userOp,
+                        entryPoint: ENTRY_POINT_V06,
+                        apiVersion: "v2"
+                    })
+                ).rejects.toThrow(`required: ~${submitted})`)
+
+                const { mempool } = await harnessSeededWith(
+                    [userOpInfo],
+                    config
+                )
+                // Zero makes packing report a userOp that is alone in its
+                // bundle.
+                await mempool.process({
+                    entryPoint: ENTRY_POINT_V06,
+                    maxGasLimit: 27_000_000n,
+                    minOpsPerBundle: 0,
+                    maxBundleCount: undefined
+                })
+
+                expect(
+                    debugMock.mock.calls.find(isCapEvent)?.[0]
+                ).toMatchObject({ projectedGas: submitted.toString() })
+            }
+        )
+
+        // 20,000 zero bytes of callData and almost no execution gas, so the
+        // calldata floor decides the bundle's gas limit.
+        const bigOps = () =>
+            [1, 2].map((id) =>
+                makeUserOpInfoV06(id, {
+                    callData: toHex(new Uint8Array(20_000)),
+                    callGasLimit: 10_000n,
+                    verificationGasLimit: 10_000n
+                })
+            )
+
+        it("splits two userOps when their calldata floor exceeds the ceiling", async () => {
+            const { mempool, store } = await harnessSeededWith(
+                bigOps(),
+                makeConfig({
+                    maxGasPerBundle: 2_000_000n,
+                    supportsEip7976: true
+                })
+            )
+
+            const bundles = await mempool.getBundles()
+
+            expect(bundleIds(bundles)).toEqual([[1], [2]])
+            expect(await outstandingIds(store, ENTRY_POINT_V06)).toEqual([])
+            // The gas limit the executor would submit for both userOps.
+            expect(debugMock.mock.calls.find(isCapEvent)?.[0]).toMatchObject({
+                reason: "Bundle gas limit exceeded",
+                projectedGas: "2785582"
+            })
+        })
+
+        it("keeps the same two userOps together with the calldata flags off", async () => {
+            const { mempool } = await harnessSeededWith(
+                bigOps(),
+                makeConfig({ maxGasPerBundle: 2_000_000n })
+            )
+
+            const bundles = await mempool.getBundles()
+
+            expect(bundleIds(bundles)).toEqual([[1, 2]])
+        })
+
+        // Lengths of the userOp lists encoded as handleOps calldata. Lists of
+        // one are left out: calculateAA95GasFloor encodes each userOp alone,
+        // which looks the same as a candidate bundle of one.
+        const encodedBundleLengths = () =>
+            vi
+                .mocked(encodeFunctionData)
+                .mock.calls.map(([call]) => call)
+                .filter((call) => call.functionName === "handleOps")
+                .map((call) => (call.args?.[0] as unknown[]).length)
+                .filter((length) => length > 1)
+
+        it.each([
+            { name: "EIP-7976 on", flags: { supportsEip7976: true } },
+            { name: "EIP-7623 on", flags: { supportsEip7623: true } },
+            { name: "the calldata flags off", flags: {} }
+        ])(
+            "encodes each candidate bundle once with $name",
+            async ({ flags }) => {
+                const { mempool } = await harnessSeededWith(
+                    [1, 2, 3].map((id) => makeUserOpInfoV07(id)),
+                    makeConfig({ ...flags, entrypoints: [ENTRY_POINT_V07] }),
+                    ENTRY_POINT_V07
+                )
+
+                const bundles = await mempool.getBundles()
+
+                expect(bundleIds(bundles)).toEqual([[1, 2, 3]])
+                expect(encodedBundleLengths()).toEqual([2, 3])
+            }
+        )
+
+        // Three different userOps whose calldata, zero and non-zero bytes,
+        // decides the bundle's gas limit.
+        const mixedFields = (id: number) => ({
+            callData:
+                `0x${"11".repeat(1_000 * id)}${"00".repeat(5_000)}` as Hex,
+            callGasLimit: 10_000n,
+            verificationGasLimit: 10_000n
+        })
+        const mixedBundles = [
+            {
+                version: "0.6",
+                entryPoint: ENTRY_POINT_V06,
+                userOpInfos: () => [
+                    makeUserOpInfoV06(1, mixedFields(1)),
+                    makeUserOpInfoV06(2, {
+                        ...mixedFields(2),
+                        paymasterAndData: PAYMASTER_AND_DATA,
+                        initCode: INIT_CODE
+                    }),
+                    makeUserOpInfoV06(3, { ...mixedFields(3), eip7702Auth })
+                ]
+            },
+            {
+                version: "0.7",
+                entryPoint: ENTRY_POINT_V07,
+                userOpInfos: () => [
+                    makeUserOpInfoV07(1, mixedFields(1)),
+                    makeUserOpInfoV07(2, {
+                        ...mixedFields(2),
+                        factory: FACTORY,
+                        factoryData: "0xdeadbeef",
+                        paymaster: PAYMASTER,
+                        paymasterData: "0x1234",
+                        paymasterVerificationGasLimit: 10_000n,
+                        paymasterPostOpGasLimit: 10_000n
+                    }),
+                    makeUserOpInfoV07(3, { ...mixedFields(3), eip7702Auth })
+                ]
+            }
+        ]
+
+        it.each(
+            mixedBundles.flatMap((bundle) => [
+                { ...bundle, flag: "supportsEip7976" },
+                { ...bundle, flag: "supportsEip7623" }
+            ])
+        )(
+            "projects a mixed $version bundle's gas and bytes with $flag as if each were encoded on its own",
+            async ({ entryPoint, userOpInfos, flag }) => {
+                const config = makeConfig({
+                    [flag]: true,
+                    entrypoints: [entryPoint]
+                })
+                const userOps = userOpInfos().map(({ userOp }) => userOp)
+                const gasLimit = (ops: UserOperation[]) =>
+                    getLocalBundleGasLimit({
+                        config,
+                        userOps: ops,
+                        beneficiary: BENEFICIARY
+                    })
+                const { mempool } = await harnessSeededWith(
+                    userOpInfos(),
+                    config,
+                    entryPoint
+                )
+
+                // Room for two, so packing reports the three it turned down.
+                await mempool.process({
+                    entryPoint,
+                    maxGasLimit: gasLimit(userOps.slice(0, 2)),
+                    minOpsPerBundle: 1,
+                    maxBundleCount: 1
+                })
+
+                expect(
+                    debugMock.mock.calls.find(isCapEvent)?.[0]
+                ).toMatchObject({
+                    userOpHash: hash(3),
+                    projectedGas: gasLimit(userOps).toString(),
+                    projectedBytes: projectBytes(userOps, entryPoint)
+                })
+            }
+        )
+
+        // Without the sum, every candidate would encode the whole bundle again.
+        it("passes its running AA95 sum to the gas projection", async () => {
+            const getLocalBundleGasLimit = vi.spyOn(
+                await import("../executor/utils"),
+                "getLocalBundleGasLimit"
+            )
+            const { mempool } = await harnessSeededWith(fourGasOps())
+
+            await mempool.getBundles()
+
+            const calls = getLocalBundleGasLimit.mock.calls.map(
+                ([args]) => args
+            )
+            getLocalBundleGasLimit.mockRestore()
+
+            expect(calls.map(({ userOps }) => userOps.length)).toEqual([
+                1, 2, 3, 4, 1
+            ])
+            for (const { userOps, aa95GasFloor } of calls) {
+                expect(aa95GasFloor).toBe(
+                    calculateAA95GasFloor({ userOps, beneficiary: BENEFICIARY })
+                )
+            }
+        })
     })
 
     // The executor dispatches every bundle a pass returns concurrently and
@@ -2945,7 +3267,8 @@ describe("Mempool.resubmitUserOps limit", () => {
         "insufficient_funds",
         "stuck_bundle_detach_failed",
         "bundle_handoff_failed",
-        "send_transport_error"
+        "send_transport_error",
+        "filterops_transport_error"
     ]
 
     // The real memory store and the real dropUserOps, so only the monitor and
@@ -4026,6 +4349,58 @@ describe("isolation and successor hold", () => {
             // The first write failed; the second was still attempted.
             expect(storeSpies.addOutstanding).toHaveBeenCalledTimes(2)
             expect(await outstandingIds(store, ENTRY_POINT_V06)).toEqual([3])
+        })
+    })
+
+    describe("after a failed bundle simulation", () => {
+        // Bundles these userOps together, then puts them back the way a
+        // failed simulation does.
+        const failTogether = async (userOps: UserOpInfo[]) => {
+            const { config } = chainConfig()
+            const harness = makeHarness({
+                config,
+                monitor: { setUserOpStatus: vi.fn() } as unknown as Monitor,
+                eventManager: {
+                    emitAddedToMempool: vi.fn()
+                } as unknown as EventManager
+            })
+            const { mempool, store } = harness
+            const dropSpy = vi.spyOn(mempool, "dropUserOps")
+            await seedOutstanding(store, ENTRY_POINT_V06, userOps)
+            const [bundle, ...others] = await mempool.getBundles()
+            expect(bundle.userOps).toHaveLength(userOps.length)
+            expect(others).toEqual([])
+
+            await mempool.resubmitUserOps({
+                userOps: bundle.userOps,
+                entryPoint: ENTRY_POINT_V06,
+                reason: "filterops_unhandled_error"
+            })
+            return { ...harness, dropSpy }
+        }
+
+        it("retries each userOp alone", async () => {
+            const { mempool, dropSpy } = await failTogether(
+                [1, 2, 3].map((id) => makeUserOpInfoV06(id))
+            )
+
+            expect(bundleIds(await mempool.getBundles())).toEqual([
+                [1],
+                [2],
+                [3]
+            ])
+            expect(dropSpy).not.toHaveBeenCalled()
+        })
+
+        it("sends the first nonce of a sender alone and holds the second", async () => {
+            const { mempool, store, dropSpy } = await failTogether([
+                slotOp(1, 0n),
+                slotOp(2, 1n)
+            ])
+
+            expect(bundleIds(await mempool.getBundles())).toEqual([[1]])
+            expect(await outstandingIds(store, ENTRY_POINT_V06)).toEqual([2])
+            expect(dropSpy).not.toHaveBeenCalled()
         })
     })
 

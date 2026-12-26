@@ -1,13 +1,16 @@
-import { type Server, createServer } from "node:http"
+import { type RequestListener, type Server, createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import type { AltoConfig } from "@alto/cli"
 import type { EventManager } from "@alto/handlers"
 import type { Logger } from "@alto/utils"
 import {
+    CallExecutionError,
     ContractFunctionExecutionError,
+    EstimateGasExecutionError,
     HttpRequestError,
     InsufficientFundsError,
     LimitExceededRpcError,
+    type PublicClient,
     RpcRequestError,
     TimeoutError,
     TransactionExecutionError,
@@ -261,7 +264,7 @@ describe("getBundleGasPrice on arbitrum", () => {
     })
 })
 
-describe("Executor.bundle send failure classification", () => {
+describe("Executor.bundle failure classification", () => {
     const logger = {
         isLevelEnabled: () => false,
         info: () => {},
@@ -289,7 +292,7 @@ describe("Executor.bundle send failure classification", () => {
             } as never
         )
 
-    const run = async (sendError: unknown) => {
+    const run = async (sendError: unknown, userOps = userOpsToBundle) => {
         const executor = new Executor({
             config: {
                 getLogger: () => logger,
@@ -308,7 +311,7 @@ describe("Executor.bundle send failure classification", () => {
             userOpBundle: {
                 entryPoint: "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789",
                 version: "0.6",
-                userOps: userOpsToBundle,
+                userOps,
                 submissionAttempts: 0
             } as never,
             networkGasPrice: { maxFeePerGas: 2n, maxPriorityFeePerGas: 1n },
@@ -439,5 +442,143 @@ describe("Executor.bundle send failure classification", () => {
                 )
             )
         ).toMatchObject({ reason: "insufficient_funds" })
+    })
+
+    describe("failed simulation", () => {
+        const oneUserOp = [userOpInfo]
+        const threeUserOps = [
+            ...userOpsToBundle,
+            { ...userOpInfo, userOpHash: "0x33" }
+        ]
+
+        const rpcFailure: RequestListener = (_req, res) => {
+            res.end(
+                JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    error: { code: -32000, message: "simulation failed" }
+                })
+            )
+        }
+        const unavailable: RequestListener = (_req, res) => {
+            res.writeHead(503).end()
+        }
+        // Never answers, so the client times out.
+        const hang: RequestListener = () => undefined
+
+        const call = (client: PublicClient) =>
+            client.call({ to: account.address })
+        const estimateGas = (client: PublicClient) =>
+            client.estimateGas({
+                account: account.address,
+                to: account.address
+            })
+
+        // The error our client really throws when the node answers like this.
+        const getClientError = async (
+            answer: RequestListener,
+            request: (client: PublicClient) => Promise<unknown>
+        ): Promise<unknown> => {
+            const server = createServer(answer)
+            await new Promise<void>((resolve) => {
+                server.listen(0, "127.0.0.1", resolve)
+            })
+            const { port } = server.address() as AddressInfo
+            const client = createPublicClient({
+                chain: foundry,
+                transport: customTransport(`http://127.0.0.1:${port}`, {
+                    logger,
+                    retryCount: 0,
+                    timeout: 100
+                })
+            })
+            try {
+                return await request(client).then(
+                    () => undefined,
+                    (error: unknown) => error
+                )
+            } finally {
+                server.closeAllConnections()
+                server.close()
+            }
+        }
+
+        // The first failure of a larger bundle always counts, because the count
+        // is what makes the mempool retry each userOp alone.
+        it.each([
+            ["three userOps, a JSON-RPC error", threeUserOps, rpcFailure],
+            ["three userOps, a timeout", threeUserOps, hang],
+            ["three userOps, HTTP 503", threeUserOps, unavailable],
+            ["one userOp, a JSON-RPC error", oneUserOp, rpcFailure]
+        ])(
+            "requeues every userOp as filterops_unhandled_error: %s",
+            async (_, userOps, answer) => {
+                const error = await getClientError(answer, call)
+                expect(error).toBeInstanceOf(CallExecutionError)
+                vi.mocked(filterOpsAndEstimateGas).mockResolvedValue({
+                    status: "unhandled_error",
+                    error
+                })
+
+                expect(await run(undefined, userOps)).toEqual({
+                    success: false,
+                    reason: "filterops_unhandled_error",
+                    rejectedUserOps: [],
+                    recoverableOps: userOps
+                })
+            }
+        )
+
+        it.each([
+            ["the call times out", hang, call, CallExecutionError],
+            ["the call gets HTTP 503", unavailable, call, CallExecutionError],
+            [
+                "the gas estimate times out",
+                hang,
+                estimateGas,
+                EstimateGasExecutionError
+            ],
+            [
+                "the gas estimate gets HTTP 503",
+                unavailable,
+                estimateGas,
+                EstimateGasExecutionError
+            ]
+        ])(
+            "requeues a lone userOp as filterops_transport_error when %s",
+            async (_, answer, request, wrapper) => {
+                const error = await getClientError(answer, request)
+                expect(error).toBeInstanceOf(wrapper)
+                vi.mocked(filterOpsAndEstimateGas).mockResolvedValue({
+                    status: "unhandled_error",
+                    error
+                })
+
+                expect(await run(undefined, oneUserOp)).toEqual({
+                    success: false,
+                    reason: "filterops_transport_error",
+                    rejectedUserOps: [],
+                    recoverableOps: oneUserOp
+                })
+            }
+        )
+
+        it("still drops the userOps of a simulation that rejects them all", async () => {
+            const rejectedUserOps = threeUserOps.map((userOp) => ({
+                ...userOp,
+                reason: "AA23 reverted"
+            }))
+            vi.mocked(filterOpsAndEstimateGas).mockResolvedValue({
+                status: "all_ops_rejected",
+                rejectedUserOps
+            } as never)
+
+            expect(await run(undefined, threeUserOps)).toEqual({
+                success: false,
+                reason: "filterops_failed",
+                rejectedUserOps,
+                recoverableOps: []
+            })
+        })
     })
 })

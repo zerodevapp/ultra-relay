@@ -355,6 +355,14 @@ export const getNonceKeyAndSequence = (nonce: bigint) => {
     return [nonceKey, nonceSequence]
 }
 
+// Check if a userOperation has a paymaster
+export function hasPaymaster(userOp: UserOperation): boolean {
+    if (isVersion06(userOp)) {
+        return !!userOp.paymasterAndData && userOp.paymasterAndData !== "0x"
+    }
+    return !!userOp.paymaster && userOp.paymaster !== "0x"
+}
+
 export function toUnpackedUserOp(
     packedUserOp: PackedUserOperation
 ): UserOperation07 {

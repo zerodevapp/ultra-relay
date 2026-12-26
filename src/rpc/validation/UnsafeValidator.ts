@@ -388,12 +388,12 @@ export class UnsafeValidator implements InterfaceValidator {
             v06LogCtx,
             () =>
                 entryPointContract.simulate
-                    .simulateValidation(
-                        [userOp],
-                        eip7702Override
+                    .simulateValidation([userOp], {
+                        gas: this.config.fixedGasLimitForEstimation,
+                        ...(eip7702Override
                             ? { stateOverride: eip7702Override }
-                            : {}
-                    )
+                            : {})
+                    })
                     .catch((e) => {
                         if (e instanceof Error) {
                             return e

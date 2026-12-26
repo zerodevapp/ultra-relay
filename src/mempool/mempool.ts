@@ -20,7 +20,6 @@ import {
     getAAError,
     getAddressFromInitCodeOrPaymasterAndData,
     getNonceKeyAndSequence,
-    getSerializedHandleOpsTx,
     getUserOpHash,
     getViemEntryPointVersion,
     isVersion06,
@@ -34,7 +33,12 @@ import { type Hex, getAddress, getContract, size, toHex } from "viem"
 import { generatePrivateKey, privateKeyToAddress } from "viem/accounts"
 import type { AltoConfig } from "../createConfig"
 import { bundleByteThreshold, getBundleCaps } from "../executor/bundleCaps"
-import { calculateAA95GasFloor } from "../executor/utils"
+import {
+    calculateAA95GasFloor,
+    encodeHandleOpsCalldata,
+    getLocalBundleGasLimit
+} from "../executor/utils"
+import { serializeTxWithDefaults } from "../rpc/estimation/preVerificationGas"
 import type { Monitor } from "./monitoring"
 import {
     type InterfaceReputationManager,
@@ -69,8 +73,11 @@ export const INFRASTRUCTURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
     // Mempool.process, onBundle hand-off threw
     "bundle_handoff_failed",
     // Executor.bundle send catch: a transport failure or rate limit in the
-    // cause chain (see isSendTransportError)
-    "send_transport_error"
+    // cause chain (see isTransportError)
+    "send_transport_error",
+    // Executor.bundle, the simulation of a lone userOperation failed the same
+    // way
+    "filterops_transport_error"
 ])
 
 // Held userOps make no bundles, so a pass ends at the first successor hold past
@@ -1060,7 +1067,6 @@ export class Mempool {
                 }
                 const processingWrites: Promise<void>[] = []
                 let gasUsed = 0n
-                let eip7702Overhead = 0n
                 const caps = getBundleCaps(this.config)
                 const gasCeiling = minBigInt(maxGasLimit, caps.gasCap)
                 const byteThreshold = bundleByteThreshold(caps.byteCap)
@@ -1250,33 +1256,40 @@ export class Mempool {
                         userOps: [userOp],
                         beneficiary
                     })
-                    if (userOp.eip7702Auth) {
-                        eip7702Overhead += 40_000n
-                    }
 
-                    // Project the ACTUAL submitted tx gas (executor scales the floor
-                    // by 105%), not the raw floor, so the budget matches what the
-                    // node sees against the per-tx gas cap.
-                    const projectedGas = scaleBigIntByPercent(
-                        gasUsed + eip7702Overhead,
-                        105n
-                    )
-
-                    // Project the serialized tx byte size if this op is added.
-                    // O(n^2): re-serializes the growing candidate bundle per op.
-                    // Bounded by bundle size (gas cap keeps n small) and runs once
-                    // per bundling tick; switch to a running per-op size delta if
-                    // packing latency ever shows up in profiles.
                     const candidateUserOps = [
                         ...currentBundle.userOps.map((info) => info.userOp),
                         userOp
                     ]
+
+                    // The gas and byte projections below share it
+                    const calldata = encodeHandleOpsCalldata({
+                        userOps: candidateUserOps,
+                        beneficiary
+                    })
+
+                    // Project the ACTUAL submitted tx gas, not the raw AA95 sum,
+                    // so the budget matches what the node sees against the
+                    // per-tx gas cap.
+                    const projectedGas = getLocalBundleGasLimit({
+                        config: this.config,
+                        userOps: candidateUserOps,
+                        beneficiary,
+                        aa95GasFloor: gasUsed,
+                        calldata
+                    })
+
+                    // Project the serialized tx byte size if this op is added.
+                    // O(n^2): encodes and serializes the growing candidate bundle
+                    // per op.
+                    // Bounded by bundle size (gas cap keeps n small) and runs once
+                    // per bundling tick; switch to a running per-op size delta if
+                    // packing latency ever shows up in profiles.
                     const projectedBytes = size(
-                        getSerializedHandleOpsTx({
-                            userOps: candidateUserOps,
-                            entryPoint,
+                        serializeTxWithDefaults({
+                            to: entryPoint,
                             chainId: this.config.chainId,
-                            removeZeros: false
+                            data: calldata
                         })
                     )
 

@@ -562,6 +562,8 @@ export class ExecutorManager {
 
                         if (
                             reason === "filterops_failed" ||
+                            reason === "filterops_unhandled_error" ||
+                            reason === "filterops_transport_error" ||
                             reason === "generic_error" ||
                             reason === "oversized_bundle" ||
                             reason === "send_transport_error"

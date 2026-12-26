@@ -12,7 +12,7 @@ import {
 import {
     type Logger,
     getRequiredPrefund,
-    getSerializedHandleOpsTx,
+    maxBigInt,
     minBigInt,
     scaleBigIntByPercent,
     timed,
@@ -31,14 +31,15 @@ import {
 import { entryPoint07Abi } from "viem/account-abstraction"
 import { formatAbiItemWithArgs } from "viem/utils"
 import type { AltoConfig } from "../createConfig"
+import { getSerializedHandleOpsTx } from "../rpc/estimation/preVerificationGas"
 import { pimlicoSimulationsAbi } from "../types/contracts/PimlicoSimulations"
 import { getEip7702DelegationOverrides } from "../utils/eip7702"
 import { getFilterOpsStateOverride } from "../utils/entryPointOverrides"
 import { getEthCallSender } from "./senderManager"
 import {
-    calculateAA95GasFloor,
-    encodeHandleOpsCalldata,
-    getAuthorizationList
+    getBundleGasLimit,
+    getCalldataFloorGas,
+    getEip7702AuthGas
 } from "./utils"
 
 export type FilterOpsResult =
@@ -52,7 +53,7 @@ export type FilterOpsResult =
       }
     | {
           status: "unhandled_error"
-          rejectedUserOps: RejectedUserOp[]
+          error: unknown
       }
     | {
           status: "all_ops_rejected"
@@ -106,54 +107,6 @@ const getChainSpecificOverhead = async ({
         default:
             return { gasUsed: 0n, gasLimit: 0n }
     }
-}
-
-const getBundleGasLimit = async ({
-    config,
-    userOpBundle,
-    entryPoint,
-    executorAddress
-}: {
-    config: AltoConfig
-    userOpBundle: UserOpInfo[]
-    entryPoint: Address
-    executorAddress: Address
-}): Promise<bigint> => {
-    const { rpcGasEstimate, publicClient } = config
-
-    let gasLimit: bigint
-
-    // On some chains we can't rely on local calculations and have to estimate the gasLimit from RPC
-    if (rpcGasEstimate) {
-        // For 7702 userOps, we need to include the authorizationList so the RPC
-        // can properly simulate with the delegated code in place
-        const authorizationList = getAuthorizationList(userOpBundle)
-
-        gasLimit = await publicClient.estimateGas({
-            to: entryPoint,
-            account: executorAddress,
-            data: encodeHandleOpsCalldata({
-                userOps: userOpBundle.map(({ userOp }) => userOp),
-                beneficiary: executorAddress
-            }),
-            ...(authorizationList ? { authorizationList } : {})
-        })
-    } else {
-        const aa95GasFloor = calculateAA95GasFloor({
-            userOps: userOpBundle.map(({ userOp }) => userOp),
-            beneficiary: executorAddress
-        })
-
-        const eip7702UserOpCount = userOpBundle.filter(
-            ({ userOp }) => userOp.eip7702Auth
-        ).length
-        const eip7702Overhead = BigInt(eip7702UserOpCount) * 40_000n
-
-        // Add 5% safety margin to local estimates.
-        gasLimit = scaleBigIntByPercent(aa95GasFloor + eip7702Overhead, 105n)
-    }
-
-    return gasLimit
 }
 
 const getFilterOpsResult = async ({
@@ -425,11 +378,35 @@ export async function filterOpsAndEstimateGas({
             }
         }
 
-        // find overhead that can't be calculated onchain
-        const bundleGasUsed =
-            filterOpsResult.gasUsed + 21_000n + offChainOverhead.gasUsed
+        const bundledUserOps = userOpsToBundle.map(({ userOp }) => userOp)
+        // An RPC estimate is sent from an executor: paymasters allowlist the
+        // executors that bundle, not the utility wallet. Mirrors upstream Alto
+        // 2fef849b. It is also the beneficiary in the calldata, so the calldata
+        // floor and the gas limit must both use it.
+        const executorAddress = getEthCallSender({ config }) ?? beneficiary
 
-        // Find gasLimit needed for this bundle
+        // The simulation fakes the EIP-7702 delegations with a state override,
+        // so it misses the gas of the authorizations. Without EIP-2780 we leave
+        // them out, so bids on other chains stay as they are.
+        // diverges from upstream #543: upstream leaves out both the
+        // authorization gas and the calldata floor, so it can bid more than the
+        // bundle earns, see ADR 0009
+        const authorizationGas = config.supportsEip2780
+            ? getEip7702AuthGas({ config, userOps: bundledUserOps })
+            : 0n
+        const bundleGasUsed =
+            maxBigInt(
+                filterOpsResult.gasUsed + 21_000n + authorizationGas,
+                getCalldataFloorGas({
+                    config,
+                    userOps: bundledUserOps,
+                    beneficiary: executorAddress
+                })
+            ) +
+            // overhead that can't be calculated onchain
+            offChainOverhead.gasUsed
+
+        // Find gasLimit needed for this bundle.
         const bundleGasLimit = await timed(
             logger,
             "getBundleGasLimit",
@@ -437,9 +414,9 @@ export async function filterOpsAndEstimateGas({
             () =>
                 getBundleGasLimit({
                     config,
-                    userOpBundle: userOpsToBundle,
+                    userOps: bundledUserOps,
                     entryPoint,
-                    executorAddress: beneficiary
+                    executorAddress
                 })
         )
 
@@ -479,13 +456,8 @@ export async function filterOpsAndEstimateGas({
     } catch (err) {
         logger.error({ err }, "Encountered unhandled error during filterOps")
         sentry.captureException(err)
-        const rejectedUserOps = userOps.map((userOp) => ({
-            ...userOp,
-            reason: "filterOps simulation error"
-        }))
-        return {
-            status: "unhandled_error",
-            rejectedUserOps
-        }
+        // A failed simulation says nothing about any one userOperation.
+        // diverges from upstream #543: upstream rejects every userOp, see ADR 0006
+        return { status: "unhandled_error", error: err }
     }
 }

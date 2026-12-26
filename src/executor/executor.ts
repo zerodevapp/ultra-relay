@@ -69,15 +69,15 @@ const RATE_LIMIT_RPC_CODES: ReadonlySet<number> = new Set([
     -32007
 ])
 
-// The node that takes the bundle transaction failed at the transport level or
-// rate-limited us: a timeout, no response at all (status undefined), a 5xx,
-// an HTTP 408 or 429, or a JSON-RPC rate-limit code. A rejected send spends no
-// gas, so counting it toward the resubmit cap would only drop valid userOps.
-// Walks the cause chain so it matches a bare error and one wrapped in a
-// TransactionExecutionError alike. Any other 4xx is the node or gateway
-// refusing this transaction (for example a 413), so it must count toward the
-// resubmit cap and falls through to the normal classification.
-const isSendTransportError = (err: unknown): boolean =>
+// The node that takes the bundle transaction or runs its simulation failed at
+// the transport level or rate-limited us: a timeout, no response at all (status
+// undefined), a 5xx, an HTTP 408 or 429, or a JSON-RPC rate-limit code. Neither
+// spends gas, so counting it toward the resubmit cap would only drop valid
+// userOps. Walks the cause chain so it matches a bare error and one wrapped in
+// viem's execution errors alike. Any other 4xx is the node or gateway refusing
+// this request (for example a 413), so it must count toward the resubmit cap
+// and falls through to the normal classification.
+const isTransportError = (err: unknown): boolean =>
     err instanceof BaseError &&
     err.walk(
         (e) =>
@@ -529,11 +529,20 @@ export class Executor {
             childLogger.error(
                 "encountered unhandled failure during filterOps simulation"
             )
+            // The failure of a larger bundle always counts, because the count
+            // makes the mempool retry each userOperation alone. Once it is
+            // alone, an outage of our node does not count.
+            // diverges from upstream #543: upstream has one reason and rejects
+            // every userOperation, see ADR 0006
+            const isOutage =
+                userOps.length === 1 && isTransportError(filterOpsResult.error)
             return {
                 success: false,
-                reason: "filterops_failed",
-                rejectedUserOps: filterOpsResult.rejectedUserOps,
-                recoverableOps: []
+                reason: isOutage
+                    ? "filterops_transport_error"
+                    : "filterops_unhandled_error",
+                rejectedUserOps: [],
+                recoverableOps: userOps
             }
         }
 
@@ -711,7 +720,7 @@ export class Executor {
 
             // Send endpoint outage: infrastructure failure, never counts toward
             // the resubmit cap (the userOps themselves are fine).
-            const transportError = isSendTransportError(err)
+            const transportError = isTransportError(err)
 
             // Unknown error, return INTERNAL FAILURE.
             if (!isViemExecutionError) {

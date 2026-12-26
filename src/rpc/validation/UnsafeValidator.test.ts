@@ -6,8 +6,17 @@ import type {
     UserOperation07
 } from "@alto/types"
 import type { Metrics } from "@alto/utils"
-import { encodeErrorResult, parseAbi, zeroAddress } from "viem"
-import { entryPoint07Address } from "viem/account-abstraction"
+import {
+    createPublicClient,
+    custom,
+    encodeErrorResult,
+    parseAbi,
+    zeroAddress
+} from "viem"
+import {
+    entryPoint06Address,
+    entryPoint07Address
+} from "viem/account-abstraction"
 import { type Mock, describe, expect, test, vi } from "vitest"
 import type { AltoConfig } from "../../createConfig"
 import type { SimulateHandleOpResult } from "../estimation/types"
@@ -57,6 +66,7 @@ const FAIL = (data: string): SimulateHandleOpResult => ({
 })
 
 const SENDER = "0x1111111111111111111111111111111111111111"
+const DELEGATE = "0x2222222222222222222222222222222222222222"
 
 const userOp07: UserOperation07 = {
     sender: SENDER,
@@ -391,6 +401,88 @@ describe("UnsafeValidator.getExecutionResult with the estimator's failed result"
         expect(result).toMatchObject({
             data: "AA23 reverted 0x",
             code: -32500
+        })
+    })
+})
+
+describe("UnsafeValidator.getValidationResultV06 simulation gas", () => {
+    // The eth_call parameters that carry simulateValidation. The node stops
+    // there, because only the request matters here.
+    const simulateValidationParams = async ({
+        fixedGasLimitForEstimation,
+        userOp = userOp06
+    }: {
+        fixedGasLimitForEstimation: bigint | undefined
+        userOp?: UserOperation06
+    }) => {
+        const request = vi.fn().mockRejectedValue(new Error("node stopped"))
+        const validator = new UnsafeValidator({
+            config: {
+                logLevel: "silent",
+                getLogger: () => silentLogger,
+                publicClient: createPublicClient({
+                    transport: custom({ request }, { retryCount: 0 })
+                }),
+                fixedGasLimitForEstimation
+            } as unknown as AltoConfig,
+            metrics: {} as unknown as Metrics,
+            gasPriceManager: {} as unknown as GasPriceManager
+        })
+        vi.spyOn(
+            validator.gasEstimationHandler.gasEstimator06,
+            "simulateHandleOp06"
+        ).mockResolvedValue(PASS)
+
+        await expect(
+            validator.getValidationResultV06({
+                userOp,
+                entryPoint: entryPoint06Address
+            })
+        ).rejects.toThrow()
+
+        expect(request).toHaveBeenCalledTimes(1)
+        const [{ method, params }] = request.mock.calls[0]
+        expect(method).toBe("eth_call")
+        expect(params[0].to).toBe(entryPoint06Address)
+        return params
+    }
+
+    test("simulateValidation carries fixed-gas-limit-for-estimation", async () => {
+        const [transaction] = await simulateValidationParams({
+            fixedGasLimitForEstimation: 16_777_216n
+        })
+
+        expect(transaction.gas).toBe("0x1000000")
+    })
+
+    test("simulateValidation carries no gas when the limit is not set", async () => {
+        const [transaction] = await simulateValidationParams({
+            fixedGasLimitForEstimation: undefined
+        })
+
+        expect(transaction).not.toHaveProperty("gas")
+    })
+
+    test("a 7702 userOp keeps its delegation override next to the gas limit", async () => {
+        const [transaction, , stateOverride] = await simulateValidationParams({
+            fixedGasLimitForEstimation: 16_777_216n,
+            userOp: {
+                ...userOp06,
+                eip7702Auth: {
+                    address: DELEGATE,
+                    chainId: 1,
+                    nonce: 0,
+                    r: "0x01",
+                    s: "0x02",
+                    v: 27n,
+                    yParity: 0
+                }
+            }
+        })
+
+        expect(transaction.gas).toBe("0x1000000")
+        expect(stateOverride).toEqual({
+            [SENDER]: { code: `0xef0100${DELEGATE.slice(2)}` }
         })
     })
 })
