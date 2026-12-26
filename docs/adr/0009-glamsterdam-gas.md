@@ -57,6 +57,18 @@ does not exist, and 35,190 more if it is not delegated and the authorization
 sets a delegate. With the flag off it charges 25,000. With `supports-eip8037` it
 adds 97,920 when no paymaster pays and the account's EntryPoint deposit is zero.
 
+When the calldata floor sets the quote, the quote deducts only the gas the
+EntryPoint is sure to bill on top of `preVerificationGas`, with one small
+exception under "Known limits". EntryPoint 0.6 bills only the gas a userOp uses,
+so nothing is deducted. EntryPoint 0.7 to 0.9 also bill 10% of the unused call
+gas, so 10% of `callGasLimit` is deducted, after dividing out our own
+`v7-call-gas-limit-multiplier`. The gas a userOp really uses is not known when we
+quote, so such a userOp can pay more than the chain charges for it.
+
+With `supports-eip7976`, an ordinary 0.6 userOp gets a higher
+`preVerificationGas` than with all flags off: about 20% to 40% more for a single
+ERC-20 transfer, and about 2.5 times as much for a batch of ten.
+
 ### Refund reserve
 
 The EntryPoint refunds unused gas money into the account's deposit after it has
@@ -108,6 +120,7 @@ Foundry version, because the version changes the contracts' on-chain addresses.
 | Area | Upstream | Ours | Why |
 |---|---|---|---|
 | Fixed gas overheads (#559) | `fixedGasOverhead` 9,830, `perUserOp` 7,260 | 21,000 and 18,300 | We keep our older, higher quotes |
+| Gas deducted from a calldata floor quote (#559) | 10% of both gas limits on 0.6; 10% of `callGasLimit` and `paymasterPostOpGasLimit` on 0.7 to 0.9 | nothing on 0.6; 10% of `callGasLimit` on 0.7 to 0.9, divided by its multiplier as upstream does | The quote may deduct only gas the EntryPoint is sure to bill. 0.6 does not bill unused gas, and the post-op limit is not always billed |
 | Exports of the fee code (#616) | exports `calcMonadPvg` and `getArbitrumL1GasEstimate` | exports neither | We have not ported upstream's Monad chain type, and Arbitrum keeps its own estimate |
 | Arbitrum L1 estimate (#616) | shared estimate that passes `removeZeros: false` | the quote and its check price the dummy-filled userOp | Changing it changes prices, which is outside this port |
 | Arbitrum validation (#634, #637) | uses the minimum L2 base fee and accepts 95% of the result | uses the current L2 base fee, with no tolerance | Same reason |
@@ -141,6 +154,10 @@ Foundry version, because the version changes the contracts' on-chain addresses.
 - With `supports-eip7623`, the bundle gas limit, packing, the entry check and
   pricing respect the calldata floor. A bundle with a lot of calldata can get a
   lower bid.
+- With `supports-eip7623`, a userOp whose calldata floor sets the quote can be
+  quoted more, because the quote deducts less gas. Around the deploy, a userOp
+  with an older quote can be rejected with `preVerificationGas is not enough`.
+  Quoting again fixes it.
 - With `fixed-gas-limit-for-estimation`, three more kinds of call carry it:
   EntryPoint 0.6 `simulateValidation`, the two safe-mode validation traces, and
   `pimlico_simulateAssetChange`.
@@ -175,6 +192,7 @@ Each `supports-*` flag also works alone.
    3.
    - Switching early quotes a new 7702 account about 230,000 gas too much, and
      about 340,000 when that account also pays for itself with an empty deposit.
+     It also raises ordinary 0.6 quotes (see "Quotes").
    - Switching late undercharges until the change is live.
    - Around the switch, userOps quoted at the old prices can be rejected with
      `preVerificationGas is not enough`. Quoting again fixes it.
@@ -216,6 +234,11 @@ base component for every chain.
 - On EntryPoint 0.9, the bundle simulation still applies the AA95 check, as
   upstream. The check compares the gas left with the userOp's gas limits, not
   with what it uses, so it can reject a valid userOp with a very high gas limit.
+- EntryPoint 0.8 and 0.9 do not bill unused call gas of 40,000 or less, so up to
+  4,000 gas of the quote's deduction may not be collected.
+- A 0.6 quote counts the signature and `paymasterAndData` about twice, as
+  upstream. This matters more with `supports-eip7976`, where the calldata floor
+  sets the quote of ordinary 0.6 userOps.
 - The bid ignores the ordinary calldata cost (4 or 16 gas per byte), as upstream.
 - `pimlico_sendUserOperationNow` does not check `preVerificationGas`.
 - The entry check against `max-gas-per-bundle` does not count authorization gas,

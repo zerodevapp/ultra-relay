@@ -83,25 +83,20 @@ describe("getBasePvgComponent with EIP-7976", () => {
     const nonZeroBytes = BigInt(encoded.filter((byte) => byte !== 0).length)
     const tokens = BigInt(encoded.length) + 3n * nonZeroBytes
 
-    // 10% of the call and verification gas limits.
-    const usedGas = 2_000n
-
     test("charges 64 gas for every byte", async () => {
         expect(encoded.length).toBe(20_576)
-        expect(await quote({ config: eip7976 })).toBe(1_335_864n)
-        expect(21_000n + 64n * 20_576n - usedGas).toBe(1_335_864n)
+        expect(await quote({ config: eip7976 })).toBe(1_337_864n)
+        expect(21_000n + 64n * 20_576n).toBe(1_337_864n)
     })
 
     test("wins over EIP-7623 when both are on", async () => {
         const both = { ...eip7976, supportsEip7623: true } as AltoConfig
 
-        expect(await quote({ config: both })).toBe(1_335_864n)
+        expect(await quote({ config: both })).toBe(1_337_864n)
     })
 
     test("keeps the EIP-7623 quote with the flag off", async () => {
-        expect(await quote({ config: eip7623 })).toBe(
-            21_000n + 10n * tokens - usedGas
-        )
+        expect(await quote({ config: eip7623 })).toBe(21_000n + 10n * tokens)
     })
 
     test("keeps the ordinary quote with both flags off", async () => {
@@ -284,7 +279,7 @@ describe("getDynamicPvgComponent with EIP-2780", () => {
         }
         const userOp = { ...withAuth(), callData: bigOp.callData }
 
-        expect(await quote({ config, userOp })).toBe(1_335_864n)
+        expect(await quote({ config, userOp })).toBe(1_337_864n)
     })
 
     test("is 0 and reads no state without an authorization", async () => {
@@ -333,6 +328,93 @@ const userOp07: UserOperation = {
     paymasterData: null,
     signature: "0x"
 }
+
+describe.each([
+    {
+        flag: "supports-eip7976",
+        config: eip7976,
+        calldataGas: (bytes: bigint, _nonZeroBytes: bigint) => 64n * bytes
+    },
+    {
+        flag: "supports-eip7623",
+        config: eip7623,
+        calldataGas: (bytes: bigint, nonZeroBytes: bigint) =>
+            10n * (bytes + 3n * nonZeroBytes)
+    }
+])(
+    "the gas deducted from a calldata floor quote with $flag",
+    ({ config, calldataGas }) => {
+        // Enough callData for the calldata floor to still win after a deduction
+        // of 101,000 gas.
+        const bigOp07: UserOperation = {
+            ...userOp07,
+            callData: toHex(new Uint8Array(40_000))
+        }
+
+        // The stipend plus the calldata floor of the encoded userOperation.
+        const calldataCost = (userOp: UserOperation) => {
+            const encoded = encodeUserOp(userOp)
+            const nonZeroBytes = encoded.filter((byte) => byte !== 0).length
+            return (
+                21_000n +
+                calldataGas(BigInt(encoded.length), BigInt(nonZeroBytes))
+            )
+        }
+
+        test.each([
+            { callGasLimit: 10_000n, verificationGasLimit: 10_000n },
+            { callGasLimit: 9_000_000n, verificationGasLimit: 10_000n },
+            { callGasLimit: 10_000n, verificationGasLimit: 9_000_000n },
+            { callGasLimit: 9_000_000n, verificationGasLimit: 9_000_000n }
+        ])(
+            "is 0 on 0.6 with callGasLimit $callGasLimit and verificationGasLimit $verificationGasLimit",
+            async (gasLimits) => {
+                const userOp = { ...bigOp, ...gasLimits }
+
+                expect(await quote({ config, userOp })).toBe(
+                    calldataCost(bigOp)
+                )
+            }
+        )
+
+        test.each([
+            { name: "without a paymaster", paymasterFields: {} },
+            {
+                name: "with a paymaster",
+                paymasterFields: {
+                    paymaster: delegate,
+                    paymasterVerificationGasLimit: 50_000n,
+                    paymasterData: "0x" as const
+                }
+            }
+        ])(
+            "ignores paymasterPostOpGasLimit on 0.7 $name",
+            async ({ paymasterFields }) => {
+                for (const paymasterPostOpGasLimit of [0n, 9_000_000n]) {
+                    const userOp = {
+                        ...bigOp07,
+                        ...paymasterFields,
+                        paymasterPostOpGasLimit
+                    }
+
+                    // 10% of the callGasLimit of 10,000.
+                    expect(await quote({ config, userOp })).toBe(
+                        calldataCost(userOp) - 1_000n
+                    )
+                }
+            }
+        )
+
+        test("is 10% of callGasLimit on 0.7", async () => {
+            const raised = { ...bigOp07, callGasLimit: 1_010_000n }
+
+            expect(
+                (await quote({ config, userOp: bigOp07 })) -
+                    (await quote({ config, userOp: raised }))
+            ).toBe(100_000n)
+        })
+    }
+)
 
 describe("getDynamicPvgComponent with EIP-8037", () => {
     const flags = { supportsEip8037: true }
@@ -431,7 +513,7 @@ describe("getDynamicPvgComponent with EIP-8037", () => {
             supportsEip7976: true
         })
 
-        expect(await quote({ config })).toBe(1_335_864n)
+        expect(await quote({ config })).toBe(1_337_864n)
     })
 
     test("fails when the deposit read fails", async () => {
@@ -629,7 +711,7 @@ describe("the RPC methods charge the authorization and the refund", () => {
             })
 
         test("eth_sendUserOperation adds the L2 part", async () => {
-            const required = 1_335_864n + (await l2PvgComponent())
+            const required = 1_337_864n + (await l2PvgComponent())
 
             await expect(
                 send({ publicClient: makePublicClient(), userOp, overrides })

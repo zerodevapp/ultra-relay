@@ -18,7 +18,8 @@ vi.hoisted(() => {
 // Regression net: a change to any snapshot is a change to what users are
 // charged. Snapshots at the default gas settings were recorded on, or checked
 // against, the code from before the settings became flags. The override cases
-// were recorded after, because that code did not read the settings.
+// were recorded after, because that code did not read the settings. The two
+// calldata floor cases with gas limit multipliers follow ADR 0009 instead.
 
 const config = {
     supportsEip7976: false,
@@ -170,7 +171,7 @@ const multiplierConfig = {
     v7PaymasterPostOpGasLimitMultiplier: 140n
 } as AltoConfig
 
-// The used gas only shows in the quote when the calldata floor wins.
+// The deducted gas only shows in the quote when the calldata floor wins.
 const calldataHeavyFields = {
     callData: toHex(new Uint8Array(20_000)),
     callGasLimit: 30_000n,
@@ -298,7 +299,7 @@ describe("getBasePvgComponent", () => {
         `)
     })
 
-    test("calldata floor deducts the used gas of a 0.6 userOp", async () => {
+    test("calldata floor deducts nothing from a 0.6 userOp", async () => {
         expect(
             await quote(
                 { ...userOp06, ...calldataHeavyFields } as UserOperation,
@@ -306,13 +307,13 @@ describe("getBasePvgComponent", () => {
             )
         ).toMatchInlineSnapshot(`
           {
-            "eip7623": 231537n,
+            "eip7623": 235930n,
             "standard": 152022n,
           }
         `)
     })
 
-    test("calldata floor deducts the used gas of a 0.7 userOp", async () => {
+    test("calldata floor deducts 10% of the call gas limit of a 0.7 userOp", async () => {
         expect(
             await quote(
                 {
@@ -324,7 +325,7 @@ describe("getBasePvgComponent", () => {
             )
         ).toMatchInlineSnapshot(`
           {
-            "eip7623": 229147n,
+            "eip7623": 233433n,
             "standard": 151946n,
           }
         `)

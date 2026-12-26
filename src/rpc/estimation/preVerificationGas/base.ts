@@ -297,43 +297,31 @@ function getEip7623transactionGasCost({
     return stipendGasCost + maxBigInt(standardCost, floorCost)
 }
 
-// during validation, collect only the gas known to be paid: the actual validation and 10% of execution gas.
+// The gas the EntryPoint is sure to bill on top of preVerificationGas. The
+// calldata floor quote deducts it.
+//
+// EntryPoint 0.6 bills only the gas a userOperation uses, which is not known
+// here. 0.7 to 0.9 also bill 10% of the unused call gas, so at least 10% of
+// callGasLimit is billed. 0.8 and 0.9 skip that when 40,000 gas or less is
+// unused.
+//
+// diverges from upstream #559: upstream also counts 10% of the 0.6 gas limits
+// and of paymasterPostOpGasLimit, which are not always billed, see ADR 0009
 function getUserOpGasUsed({
     userOp,
     config
 }: { userOp: UserOperation; config: AltoConfig }): bigint {
-    // Extract all multipliers from config
-    const {
-        v6CallGasLimitMultiplier,
-        v6VerificationGasLimitMultiplier,
-        v7CallGasLimitMultiplier,
-        v7PaymasterPostOpGasLimitMultiplier
-    } = config
-
     if (isVersion06(userOp)) {
-        const realCallGasLimit = unscaleBigIntByPercent(
-            userOp.callGasLimit,
-            BigInt(v6CallGasLimitMultiplier)
-        )
-        const realVerificationGasLimit = unscaleBigIntByPercent(
-            userOp.verificationGasLimit,
-            BigInt(v6VerificationGasLimitMultiplier)
-        )
-
-        return (realCallGasLimit + realVerificationGasLimit) / 10n
+        return 0n
     }
 
     if (isVersion07(userOp)) {
         const realCallGasLimit = unscaleBigIntByPercent(
             userOp.callGasLimit,
-            BigInt(v7CallGasLimitMultiplier)
-        )
-        const realPaymasterPostOpGasLimit = unscaleBigIntByPercent(
-            userOp.paymasterPostOpGasLimit ?? 0n,
-            BigInt(v7PaymasterPostOpGasLimitMultiplier)
+            BigInt(config.v7CallGasLimitMultiplier)
         )
 
-        return (realCallGasLimit + realPaymasterPostOpGasLimit) / 10n
+        return realCallGasLimit / 10n
     }
 
     throw new Error("Invalid user operation version")
