@@ -17,7 +17,7 @@ import {
     getUserOpHash,
     scaleBigIntByPercent
 } from "@alto/utils"
-import { type Hex, getAddress, size, toHex } from "viem"
+import { type Hex, encodeFunctionData, getAddress, size, toHex } from "viem"
 import {
     type Mock,
     type MockInstance,
@@ -30,7 +30,11 @@ import {
 } from "vitest"
 import type { AltoConfig } from "../createConfig"
 import { bundleByteThreshold, getBundleCaps } from "../executor/bundleCaps"
-import { calculateAA95GasFloor, getBundleGasLimit } from "../executor/utils"
+import {
+    calculateAA95GasFloor,
+    getBundleGasLimit,
+    getLocalBundleGasLimit
+} from "../executor/utils"
 import { getSerializedHandleOpsTx } from "../rpc/estimation/preVerificationGas"
 import { addToMempoolIfValid } from "../rpc/methods/eth_sendUserOperation"
 import type { RpcHandler } from "../rpc/rpcHandler"
@@ -55,6 +59,12 @@ import {
 // building the transport.
 vi.hoisted(() => {
     process.env.BETTER_STACK_TOKEN = ""
+})
+
+// Spied so a test can count how often a bundle's calldata is encoded.
+vi.mock("viem", async (importOriginal) => {
+    const viem = await importOriginal<typeof import("viem")>()
+    return { ...viem, encodeFunctionData: vi.fn(viem.encodeFunctionData) }
 })
 
 const ENTRY_POINT_V06 = "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789" as Address
@@ -2122,6 +2132,121 @@ describe("Mempool.getBundles", () => {
 
             expect(bundleIds(bundles)).toEqual([[1, 2]])
         })
+
+        // Lengths of the userOp lists encoded as handleOps calldata. Lists of
+        // one are left out: calculateAA95GasFloor encodes each userOp alone,
+        // which looks the same as a candidate bundle of one.
+        const encodedBundleLengths = () =>
+            vi
+                .mocked(encodeFunctionData)
+                .mock.calls.map(([call]) => call)
+                .filter((call) => call.functionName === "handleOps")
+                .map((call) => (call.args?.[0] as unknown[]).length)
+                .filter((length) => length > 1)
+
+        it.each([
+            { name: "EIP-7976 on", flags: { supportsEip7976: true } },
+            { name: "EIP-7623 on", flags: { supportsEip7623: true } },
+            { name: "the calldata flags off", flags: {} }
+        ])(
+            "encodes each candidate bundle once with $name",
+            async ({ flags }) => {
+                const { mempool } = await harnessSeededWith(
+                    [1, 2, 3].map((id) => makeUserOpInfoV07(id)),
+                    makeConfig({ ...flags, entrypoints: [ENTRY_POINT_V07] }),
+                    ENTRY_POINT_V07
+                )
+
+                const bundles = await mempool.getBundles()
+
+                expect(bundleIds(bundles)).toEqual([[1, 2, 3]])
+                expect(encodedBundleLengths()).toEqual([2, 3])
+            }
+        )
+
+        // Three different userOps whose calldata, zero and non-zero bytes,
+        // decides the bundle's gas limit.
+        const mixedFields = (id: number) => ({
+            callData:
+                `0x${"11".repeat(1_000 * id)}${"00".repeat(5_000)}` as Hex,
+            callGasLimit: 10_000n,
+            verificationGasLimit: 10_000n
+        })
+        const mixedBundles = [
+            {
+                version: "0.6",
+                entryPoint: ENTRY_POINT_V06,
+                userOpInfos: () => [
+                    makeUserOpInfoV06(1, mixedFields(1)),
+                    makeUserOpInfoV06(2, {
+                        ...mixedFields(2),
+                        paymasterAndData: PAYMASTER_AND_DATA,
+                        initCode: INIT_CODE
+                    }),
+                    makeUserOpInfoV06(3, { ...mixedFields(3), eip7702Auth })
+                ]
+            },
+            {
+                version: "0.7",
+                entryPoint: ENTRY_POINT_V07,
+                userOpInfos: () => [
+                    makeUserOpInfoV07(1, mixedFields(1)),
+                    makeUserOpInfoV07(2, {
+                        ...mixedFields(2),
+                        factory: FACTORY,
+                        factoryData: "0xdeadbeef",
+                        paymaster: PAYMASTER,
+                        paymasterData: "0x1234",
+                        paymasterVerificationGasLimit: 10_000n,
+                        paymasterPostOpGasLimit: 10_000n
+                    }),
+                    makeUserOpInfoV07(3, { ...mixedFields(3), eip7702Auth })
+                ]
+            }
+        ]
+
+        it.each(
+            mixedBundles.flatMap((bundle) => [
+                { ...bundle, flag: "supportsEip7976" },
+                { ...bundle, flag: "supportsEip7623" }
+            ])
+        )(
+            "projects a mixed $version bundle's gas and bytes with $flag as if each were encoded on its own",
+            async ({ entryPoint, userOpInfos, flag }) => {
+                const config = makeConfig({
+                    [flag]: true,
+                    entrypoints: [entryPoint]
+                })
+                const userOps = userOpInfos().map(({ userOp }) => userOp)
+                const gasLimit = (ops: UserOperation[]) =>
+                    getLocalBundleGasLimit({
+                        config,
+                        userOps: ops,
+                        beneficiary: BENEFICIARY
+                    })
+                const { mempool } = await harnessSeededWith(
+                    userOpInfos(),
+                    config,
+                    entryPoint
+                )
+
+                // Room for two, so packing reports the three it turned down.
+                await mempool.process({
+                    entryPoint,
+                    maxGasLimit: gasLimit(userOps.slice(0, 2)),
+                    minOpsPerBundle: 1,
+                    maxBundleCount: 1
+                })
+
+                expect(
+                    debugMock.mock.calls.find(isCapEvent)?.[0]
+                ).toMatchObject({
+                    userOpHash: hash(3),
+                    projectedGas: gasLimit(userOps).toString(),
+                    projectedBytes: projectBytes(userOps, entryPoint)
+                })
+            }
+        )
 
         // Without the sum, every candidate would encode the whole bundle again.
         it("passes its running AA95 sum to the gas projection", async () => {

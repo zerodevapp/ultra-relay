@@ -14,7 +14,7 @@ import { encodeHandleOpsCalldata } from "../../../executor/utils"
 import { fillUserOpWithDummyData } from "./encodeUserOp"
 
 // Helper function to serialize transaction with default values
-function serializeTxWithDefaults(txParams: any) {
+export function serializeTxWithDefaults(txParams: any) {
     // Default values for required fields
     txParams.nonce = 999999
     txParams.gasLimit = maxUint64

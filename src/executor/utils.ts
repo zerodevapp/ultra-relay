@@ -29,9 +29,9 @@ import type { AltoConfig } from "../createConfig"
 import { EIP2780_MAX_AUTH_GAS, getEip7702AuthAddress } from "../utils/eip7702"
 import { EIP8037_NEW_SLOT_STATE_GAS } from "../utils/eip8037"
 
-// Gas the bundle's EIP-7702 authorizations cost on top of running its userOps.
-// This is the bundle's worst case; the quote's getEip7702Overhead has one
-// userOp's exact cost.
+// Gas the bundle's EIP-7702 authorizations cost on top of running its
+// userOperations. This is the bundle's worst case; the quote's
+// getEip7702Overhead has one userOperation's exact cost.
 // diverges from upstream #776: upstream has this inline in getBundleGasLimit.
 // The entry check and packing need it too, see ADR 0009
 export const getEip7702AuthGas = ({
@@ -50,12 +50,13 @@ export const getEip7702AuthGas = ({
 }
 
 // Gas for the EntryPoint's refunds of unused prefund. Under EIP-8037 a refund
-// into an empty deposit creates the slot, after the userOp's gas cost is fixed.
-// We do not read the deposits, so this is the bundle's worst case. A paymaster's
-// deposit already exists, and without a maxFeePerGas there is no prefund.
+// into an empty deposit creates the slot, after the userOperation's gas cost is
+// fixed. We do not read the deposits, so this is the bundle's worst case. A
+// paymaster's deposit already exists, and without a maxFeePerGas there is no
+// prefund.
 // diverges from upstream #782: upstream bills this gas but does not reserve it,
-// so a userOp with tight gas limits runs out of gas on every attempt, see
-// ADR 0009
+// so a userOperation with tight gas limits runs out of gas on every attempt,
+// see ADR 0009
 export const getRefundReserveGas = ({
     config,
     userOps
@@ -80,28 +81,33 @@ export const getRefundReserveGas = ({
 export const getCalldataFloorGas = ({
     config,
     userOps,
-    beneficiary
+    beneficiary,
+    calldata
 }: {
     config: AltoConfig
     userOps: UserOperation[]
     beneficiary: Address
+    calldata?: Hex // The handleOps calldata of userOps, when already encoded
 }): bigint => {
-    // Return before encoding: packing calls this for every candidate userOp.
+    // Return before encoding: packing calls this for every candidate
+    // userOperation.
     if (!(config.supportsEip7623 || config.supportsEip7976)) {
         return 0n
     }
 
-    const calldata = toBytes(encodeHandleOpsCalldata({ userOps, beneficiary }))
+    const bytes = toBytes(
+        calldata ?? encodeHandleOpsCalldata({ userOps, beneficiary })
+    )
 
     if (config.supportsEip7976) {
         return (
             config.transactionGasStipend +
-            BigInt(calldata.length) * config.eip7976FloorPerByteGas
+            BigInt(bytes.length) * config.eip7976FloorPerByteGas
         )
     }
 
-    const nonZeroBytes = BigInt(calldata.filter((byte) => byte !== 0).length)
-    const zeroBytes = BigInt(calldata.length) - nonZeroBytes
+    const nonZeroBytes = BigInt(bytes.filter((byte) => byte !== 0).length)
+    const zeroBytes = BigInt(bytes.length) - nonZeroBytes
     const tokens = zeroBytes + nonZeroBytes * config.eip7623TokensPerNonzeroByte
 
     return (
@@ -118,12 +124,15 @@ export const getLocalBundleGasLimit = ({
     config,
     userOps,
     beneficiary,
-    aa95GasFloor
+    aa95GasFloor,
+    calldata
 }: {
     config: AltoConfig
     userOps: UserOperation[]
     beneficiary: Address
-    aa95GasFloor?: bigint // Pass it when already known, to skip encoding every userOp
+    // Pass it when already known, to skip encoding every userOperation
+    aa95GasFloor?: bigint
+    calldata?: Hex // The handleOps calldata of userOps, when already encoded
 }): bigint => {
     const executionGas =
         (aa95GasFloor ?? calculateAA95GasFloor({ userOps, beneficiary })) +
@@ -136,7 +145,7 @@ export const getLocalBundleGasLimit = ({
     return scaleBigIntByPercent(
         maxBigInt(
             executionGas,
-            getCalldataFloorGas({ config, userOps, beneficiary })
+            getCalldataFloorGas({ config, userOps, beneficiary, calldata })
         ),
         105n
     )

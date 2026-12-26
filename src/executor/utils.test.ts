@@ -382,6 +382,25 @@ describe("getLocalBundleGasLimit", () => {
         ).toBe(1_407_176n)
     })
 
+    // Packing encodes the candidate bundle itself and hands the calldata over.
+    it("uses the calldata it is given instead of encoding", () => {
+        const unencodable = {} as unknown as UserOperation
+        const calldata = encodeHandleOpsCalldata({
+            userOps: [bigOp],
+            beneficiary
+        })
+
+        expect(
+            getLocalBundleGasLimit({
+                config: eip7976,
+                userOps: [unencodable],
+                beneficiary,
+                aa95GasFloor: 100_000n,
+                calldata
+            })
+        ).toBe(1_407_176n)
+    })
+
     // Packing calls this for every candidate userOp and already has the sum.
     it("encodes no userOp when given the sum with both calldata flags off", () => {
         const { eip7702Auth } = op7702

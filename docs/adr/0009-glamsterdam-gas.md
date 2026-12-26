@@ -178,7 +178,8 @@ The switch is manual. It turns on `supports-eip7976`, `supports-eip2780`,
 Each `supports-*` flag also works alone.
 
 1. Deploy the sender fix for the RPC estimate to Ethereum Sepolia and mainnet
-   before relying on the config-only stopgap (`rpc-gas-estimate`).
+   before relying on the config-only stopgap (`rpc-gas-estimate` together with
+   `fixed-gas-limit-for-estimation` at 16,777,216 or below).
 2. Deploy the new simulation contracts on mainnet before the fork (ZER-1452).
    They are much cheaper to deploy before it.
 3. Once ZER-1452 and this change are merged, deploy that build to Ethereum
@@ -186,10 +187,12 @@ Each `supports-*` flag also works alone.
    that a boosted 7702 userOp from an empty account lands in its first bundle.
    The build matters: an older build ignores the unknown option without an
    error, so the switch looks on and does nothing.
-4. Deploy the same build to mainnet, and have `rpc-gas-estimate` on before the
-   fork. Turn on `glamsterdam-enabled` as close to the fork time as practical.
-   Some days later, remove `rpc-gas-estimate`, then repeat the check from step
-   3.
+4. Deploy the same build to mainnet, and have the stopgap (`rpc-gas-estimate`
+   and the fixed simulation gas limit) on before the fork. Turn on
+   `glamsterdam-enabled` as close to the fork time as practical. Some days
+   later, remove `rpc-gas-estimate`, then repeat the check from step 3.
+   `fixed-gas-limit-for-estimation` can stay at 16,777,216 or below, or be
+   unset, because the switch sets it.
    - Switching early quotes a new 7702 account about 230,000 gas too much, and
      about 340,000 when that account also pays for itself with an empty deposit.
      It also raises ordinary 0.6 quotes (see "Quotes").
@@ -198,7 +201,11 @@ Each `supports-*` flag also works alone.
      `preVerificationGas is not enough`. Quoting again fixes it.
 5. Either this support or the stopgap must be live at the fork. With neither,
    new accounts' userOps do not land. With only the stopgap, bundles land but
-   quotes stay too low, and paid 7702 userOps from new accounts lose money.
+   quotes stay too low, and paid 7702 userOps from new accounts lose money. The
+   stopgap needs both settings. With `rpc-gas-estimate` alone, the simulations
+   undercount the gas for new state. On a local test chain, bundles that create
+   an account then went out with a gas limit above 16,777,216, and the EntryPoint
+   billed paid userOps for less gas than the bundle used.
 
 A relay that turns the switch on must have `fixed-gas-limit-for-estimation` at
 16,777,216 or below, or unset. A higher value is accepted without a warning, as
@@ -225,7 +232,10 @@ base component for every chain.
 - The executor applies `executor-gas-multiplier` and rounds the gas limit up to
   a multiple of 4,337 after the cap check. At the default multiplier of 100, a
   nearly full bundle can end up to 4,336 gas over the cap; a higher multiplier
-  adds to that. The node rejects it and each userOp is retried alone.
+  adds to that. Before the fork the node rejects such a transaction and each
+  userOp is retried alone. After the fork the node accepts it, but the
+  EntryPoint cannot see the gas above the cap, so up to 4,336 gas may go
+  unbilled at the default multiplier.
 - The entry check, packing and the submitted transaction encode different wallet
   addresses. The results differ by a few hundred gas, which the 5% margin covers.
 - On EntryPoint 0.6, `simulateHandleOp` runs from the utility wallet, so a

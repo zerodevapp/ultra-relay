@@ -35,9 +35,10 @@ import type { AltoConfig } from "../createConfig"
 import { bundleByteThreshold, getBundleCaps } from "../executor/bundleCaps"
 import {
     calculateAA95GasFloor,
+    encodeHandleOpsCalldata,
     getLocalBundleGasLimit
 } from "../executor/utils"
-import { getSerializedHandleOpsTx } from "../rpc/estimation/preVerificationGas"
+import { serializeTxWithDefaults } from "../rpc/estimation/preVerificationGas"
 import type { Monitor } from "./monitoring"
 import {
     type InterfaceReputationManager,
@@ -1261,6 +1262,12 @@ export class Mempool {
                         userOp
                     ]
 
+                    // The gas and byte projections below share it
+                    const calldata = encodeHandleOpsCalldata({
+                        userOps: candidateUserOps,
+                        beneficiary
+                    })
+
                     // Project the ACTUAL submitted tx gas, not the raw AA95 sum,
                     // so the budget matches what the node sees against the
                     // per-tx gas cap.
@@ -1268,20 +1275,21 @@ export class Mempool {
                         config: this.config,
                         userOps: candidateUserOps,
                         beneficiary,
-                        aa95GasFloor: gasUsed
+                        aa95GasFloor: gasUsed,
+                        calldata
                     })
 
                     // Project the serialized tx byte size if this op is added.
-                    // O(n^2): re-serializes the growing candidate bundle per op.
+                    // O(n^2): encodes and serializes the growing candidate bundle
+                    // per op.
                     // Bounded by bundle size (gas cap keeps n small) and runs once
                     // per bundling tick; switch to a running per-op size delta if
                     // packing latency ever shows up in profiles.
                     const projectedBytes = size(
-                        getSerializedHandleOpsTx({
-                            userOps: candidateUserOps,
-                            entryPoint,
+                        serializeTxWithDefaults({
+                            to: entryPoint,
                             chainId: this.config.chainId,
-                            removeZeros: false
+                            data: calldata
                         })
                     )
 

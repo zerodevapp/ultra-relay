@@ -6,4 +6,7 @@ export {
     type GasOverheads
 } from "./base"
 export { getL2PvgComponent } from "./l2"
-export { getSerializedHandleOpsTx } from "./serializedHandleOpsTx"
+export {
+    getSerializedHandleOpsTx,
+    serializeTxWithDefaults
+} from "./serializedHandleOpsTx"
