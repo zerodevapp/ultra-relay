@@ -338,10 +338,10 @@ describe("Executor.bundle send failure classification", () => {
     // How viem surfaces a JSON-RPC error body: the RpcRequestError keeps the
     // provider's code, wrapped in a typed error (LimitExceededRpcError for
     // -32005, UnknownRpcError for codes it has no class for).
-    const rpcError = (code: number) =>
+    const rpcError = (code: number, message = "provider error") =>
         new RpcRequestError({
             body: {},
-            error: { code, message: "provider error" },
+            error: { code, message },
             url: "http://node"
         })
 
@@ -371,6 +371,42 @@ describe("Executor.bundle send failure classification", () => {
             recoverableOps: userOpsToBundle
         })
     })
+
+    it.each([
+        // What the HyperEVM relay logged on 2026-12-24 (ZDS-450).
+        [-32000, "Invalid transaction response."],
+        // The prefixed form this provider also uses for "nonce too low".
+        [-31999, "L1 eth api error: invalid transaction response"]
+    ])(
+        "returns send_transport_error when HyperEVM is halted for an upgrade: %s %s",
+        async (code, message) => {
+            expect(
+                await run(
+                    executionError(new UnknownRpcError(rpcError(code, message)))
+                )
+            ).toMatchObject({
+                success: false,
+                reason: "send_transport_error",
+                recoverableOps: userOpsToBundle
+            })
+        }
+    )
+
+    it.each([
+        "nonce too low: next nonce 5, tx nonce 4",
+        "invalid transaction: gas limit too low"
+    ])(
+        "keeps generic_error for a real -32000 rejection: %s",
+        async (message) => {
+            expect(
+                await run(
+                    executionError(
+                        new UnknownRpcError(rpcError(-32000, message))
+                    )
+                )
+            ).toMatchObject({ reason: "generic_error" })
+        }
+    )
 
     it("keeps generic_error for a JSON-RPC rejection that is not a rate limit", async () => {
         expect(

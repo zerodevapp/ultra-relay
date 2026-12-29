@@ -86,7 +86,12 @@ const isSendTransportError = (err: unknown): boolean =>
                 (e.status === undefined ||
                     e.status >= 500 ||
                     TRANSIENT_HTTP_STATUSES.has(e.status))) ||
-            (e instanceof RpcRequestError && RATE_LIMIT_RPC_CODES.has(e.code))
+            (e instanceof RpcRequestError &&
+                (RATE_LIMIT_RPC_CODES.has(e.code) ||
+                    // Alchemy's answer on HyperEVM while the chain is halted
+                    // for an upgrade. Matched by text: its code (-32000) also
+                    // covers real rejections such as nonce too low.
+                    /invalid transaction response/i.test(e.details)))
     ) !== null
 
 type HandleOpsTxParams = {

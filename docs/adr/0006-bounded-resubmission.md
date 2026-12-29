@@ -69,6 +69,11 @@ with an `HttpRequestError` that has no status (a network failure), a status of
 (429, `-32005` from `LimitExceededRpcError`, or QuickNode's `-32007`). These
 are the same codes viem's own retry logic treats as transient. A rejected send
 spends no gas, so counting a rate limit would only drop valid user operations.
+One halted-chain answer is matched as well, by its text: `Invalid transaction
+response.`, which Alchemy returns on HyperEVM while the chain is stopped for a
+network upgrade (about a minute, roughly weekly). Counting it dropped 13 user
+operations during the upgrade of Dec 24 2026. Its code, `-32000`, is not used,
+because it also carries real rejections such as `nonce too low`.
 Any other 4xx (for example a gateway 413) stays `generic_error` and counts, so
 a deterministic rejection is still bounded.
 
