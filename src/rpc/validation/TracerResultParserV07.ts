@@ -498,6 +498,7 @@ export function tracerResultParserV07(
     const illegalNonZeroValueCall = callStack.find(
         (call) =>
             call.to !== entryPointAddress &&
+            call.value !== "0x" &&
             hexToBigInt(call.value ?? "0x0") !== 0n
     )
 

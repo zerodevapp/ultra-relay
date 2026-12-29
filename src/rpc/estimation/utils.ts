@@ -3,7 +3,7 @@ import type {
     UserOperation06,
     UserOperation07
 } from "@alto/types"
-import { ValidationErrors, executionResultSchema } from "@alto/types"
+import { RpcError, ValidationErrors, executionResultSchema } from "@alto/types"
 import {
     type Logger,
     deepHexlify,
@@ -138,6 +138,16 @@ export const simulationErrors = parseAbi([
     "error CallPhaseReverted(bytes reason)"
 ])
 
+function invalidSimulationResponse(): RpcError {
+    return new RpcError(
+        "Could not decode the relay simulation response",
+        -32603,
+        {
+            faultOrigin: "relay_simulation"
+        }
+    )
+}
+
 export function decodeSimulateHandleOpError(
     error: unknown,
     logger: Logger,
@@ -146,11 +156,7 @@ export function decodeSimulateHandleOpError(
     // Check if it's a BaseError with ContractFunctionRevertedError
     if (!(error instanceof BaseError)) {
         logger.warn("Not a BaseError")
-        return {
-            result: "failed",
-            data: "Unknown error, could not parse simulate validation result.",
-            code: ValidationErrors.SimulateValidation
-        }
+        throw invalidSimulationResponse()
     }
 
     let errorName: string
@@ -179,11 +185,7 @@ export function decodeSimulateHandleOpError(
 
         if (!error.data?.args) {
             logger.warn("Missing args")
-            return {
-                result: "failed",
-                data: "Unknown error, could not parse simulate validation result.",
-                code: ValidationErrors.SimulateValidation
-            }
+            throw invalidSimulationResponse()
         }
 
         errorName = error.data.errorName
@@ -205,11 +207,7 @@ export function decodeSimulateHandleOpError(
 
         if (!rawRevertBytes) {
             logger.warn("Failed to find raw revert bytes")
-            return {
-                result: "failed",
-                data: "Unknown error, could not parse simulate validation result.",
-                code: ValidationErrors.SimulateValidation
-            }
+            throw invalidSimulationResponse()
         }
 
         try {
@@ -228,18 +226,10 @@ export function decodeSimulateHandleOpError(
             args = decoded.args || []
         } catch (_decodeError) {
             logger.warn({ rawRevertBytes }, "Failed to decode raw revert bytes")
-            return {
-                result: "failed",
-                data: "Unknown error, could not parse simulate validation result.",
-                code: ValidationErrors.SimulateValidation
-            }
+            throw invalidSimulationResponse()
         }
     } else {
-        return {
-            result: "failed",
-            data: "Unknown error, could not parse simulate validation result.",
-            code: ValidationErrors.SimulateValidation
-        }
+        throw invalidSimulationResponse()
     }
 
     switch (errorName) {
@@ -291,11 +281,7 @@ export function decodeSimulateHandleOpError(
                 { errorName },
                 "Unknown ContractFunctionRevertedError name"
             )
-            return {
-                result: "failed",
-                data: "Unknown error, could not parse simulate validation result.",
-                code: ValidationErrors.SimulateValidation
-            }
+            throw invalidSimulationResponse()
         }
     }
 }
