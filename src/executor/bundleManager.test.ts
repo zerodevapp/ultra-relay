@@ -343,7 +343,7 @@ describe("BundleManager.processIncludedBundle", () => {
         const run = h.runBundle(userOps)
         await flush()
 
-        expect(h.bundleManager.getPendingBundles()).toEqual([])
+        expect(h.bundleManager.getPendingBundles()).toHaveLength(1)
         expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
         expect(h.removeSubmittedUserOps).not.toHaveBeenCalled()
         expect(h.cacheSet).not.toHaveBeenCalled()
@@ -359,6 +359,7 @@ describe("BundleManager.processIncludedBundle", () => {
         removal.resolve()
         await run.done
 
+        expect(h.bundleManager.getPendingBundles()).toEqual([])
         expect(h.cacheSet).toHaveBeenCalledTimes(3)
         expect(h.setUserOpStatus).toHaveBeenCalledTimes(3)
         for (const op of userOps) {
@@ -522,37 +523,164 @@ describe("BundleManager.processIncludedBundle", () => {
         expect(h.emitIncludedOnChain).toHaveBeenCalledTimes(1)
     })
 
-    it("B6: a wallet release failure rejects before any op work", async () => {
+    it("B6: a wallet release failure keeps the bundle tracked and retries wallet release", async () => {
         const h = createHarness()
+        h.setUserOpStatus.mockResolvedValue(undefined)
         const error = new Error("wallet release failed")
         h.markWalletProcessed.mockRejectedValueOnce(error)
+        const userOps = [makeUserOpInfo(1)]
+        const submittedBundle = makeSubmittedBundle(userOps)
+        const bundleReceipt = makeIncludedStatus(userOps)
+        h.bundleManager.trackBundle(submittedBundle)
 
-        const run = h.runBundle([makeUserOpInfo(1)])
-        await run.done
+        await expect(
+            h.bundleManager.processIncludedBundle({
+                submittedBundle,
+                bundleReceipt,
+                blockReceivedTimestamp: 5000
+            })
+        ).rejects.toBe(error)
 
-        expect(run.state.error).toBe(error)
-        // Tracking was already dropped; nothing is rolled back.
-        expect(h.bundleManager.getPendingBundles()).toEqual([])
+        // Tracking stays until settlement succeeds so the next block retries.
+        expect(h.bundleManager.getPendingBundles()).toEqual([submittedBundle])
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(false)
         expect(h.removeSubmittedUserOps).not.toHaveBeenCalled()
         expect(h.cacheSet).not.toHaveBeenCalled()
         expect(h.setUserOpStatus).not.toHaveBeenCalled()
         expect(h.inclusionLogs()).toEqual([])
+
+        // Retry succeeds: wallet release runs again since it failed earlier.
+        await h.bundleManager.processIncludedBundle({
+            submittedBundle,
+            bundleReceipt,
+            blockReceivedTimestamp: 5000
+        })
+
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(2)
+        expect(h.removeSubmittedUserOps).toHaveBeenCalledTimes(1)
+        expect(h.setUserOpStatus).toHaveBeenCalledTimes(1)
+        expect(h.bundleManager.getPendingBundles()).toEqual([])
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(false)
     })
 
-    it("B6: a submitted-store removal failure rejects before any op work", async () => {
+    it("B6: a submitted-store removal failure skips wallet release on retry", async () => {
         const h = createHarness()
+        h.setUserOpStatus.mockResolvedValue(undefined)
         const error = new Error("store removal failed")
         h.removeSubmittedUserOps.mockRejectedValueOnce(error)
+        const userOps = [makeUserOpInfo(1)]
+        const submittedBundle = makeSubmittedBundle(userOps)
+        const bundleReceipt = makeIncludedStatus(userOps)
+        h.bundleManager.trackBundle(submittedBundle)
 
-        const run = h.runBundle([makeUserOpInfo(1)])
-        await run.done
+        await expect(
+            h.bundleManager.processIncludedBundle({
+                submittedBundle,
+                bundleReceipt,
+                blockReceivedTimestamp: 5000
+            })
+        ).rejects.toBe(error)
 
-        expect(run.state.error).toBe(error)
-        expect(h.bundleManager.getPendingBundles()).toEqual([])
+        expect(h.bundleManager.getPendingBundles()).toEqual([submittedBundle])
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(true)
         expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
         expect(h.cacheSet).not.toHaveBeenCalled()
         expect(h.setUserOpStatus).not.toHaveBeenCalled()
         expect(h.inclusionLogs()).toEqual([])
+
+        // Retry does not release the wallet a second time.
+        await h.bundleManager.processIncludedBundle({
+            submittedBundle,
+            bundleReceipt,
+            blockReceivedTimestamp: 5000
+        })
+
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
+        expect(h.removeSubmittedUserOps).toHaveBeenCalledTimes(2)
+        expect(h.setUserOpStatus).toHaveBeenCalledTimes(1)
+        expect(h.emitIncludedOnChain).toHaveBeenCalledTimes(1)
+        expect(h.bundleManager.getPendingBundles()).toEqual([])
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(false)
+    })
+
+    it("B6: a per-op failure skips wallet release, store removal, and settled ops on retry", async () => {
+        const h = createHarness()
+        const [op1, op2, op3] = [1, 2, 3].map(makeUserOpInfo)
+        const error = new Error("status write failed")
+        h.setUserOpStatus
+            .mockResolvedValueOnce(undefined)
+            .mockRejectedValueOnce(error)
+            .mockResolvedValueOnce(undefined)
+            .mockResolvedValueOnce(undefined)
+        const submittedBundle = makeSubmittedBundle([op1, op2, op3])
+        const bundleReceipt = makeIncludedStatus([op1, op2, op3])
+        h.bundleManager.trackBundle(submittedBundle)
+
+        await expect(
+            h.bundleManager.processIncludedBundle({
+                submittedBundle,
+                bundleReceipt,
+                blockReceivedTimestamp: 5000
+            })
+        ).rejects.toBe(error)
+
+        expect(h.bundleManager.getPendingBundles()).toEqual([submittedBundle])
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
+        expect(h.removeSubmittedUserOps).toHaveBeenCalledTimes(1)
+        expect(calledHashes(h.emitIncludedOnChain)).toEqual(hashes([op1, op3]))
+
+        // Retry only processes op2 without re-freeing the wallet or repeating op1/op3.
+        await h.bundleManager.processIncludedBundle({
+            submittedBundle,
+            bundleReceipt,
+            blockReceivedTimestamp: 5000
+        })
+
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
+        expect(h.removeSubmittedUserOps).toHaveBeenCalledTimes(1)
+        expect(h.setUserOpStatus).toHaveBeenCalledTimes(4)
+        expect(calledHashes(h.emitIncludedOnChain)).toEqual(
+            hashes([op1, op2, op3])
+        )
+        expect(h.inc).toHaveBeenCalledTimes(3)
+        expect(h.updateUserOpIncludedStatus).toHaveBeenCalledTimes(3)
+        expect(h.bundleManager.getPendingBundles()).toEqual([])
+    })
+
+    it("B6: an untracked sync-send settle failure retains wallet-released state for block retry", async () => {
+        const h = createHarness()
+        h.setUserOpStatus.mockResolvedValue(undefined)
+        const error = new Error("redis blip")
+        h.removeSubmittedUserOps.mockRejectedValueOnce(error)
+        const userOps = [makeUserOpInfo(1)]
+        const submittedBundle = makeSubmittedBundle(userOps)
+        const bundleReceipt = makeIncludedStatus(userOps)
+
+        // Sync-send path runs before the bundle is tracked.
+        await expect(
+            h.bundleManager.processIncludedBundle({
+                submittedBundle,
+                bundleReceipt,
+                blockReceivedTimestamp: 5000
+            })
+        ).rejects.toBe(error)
+
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(true)
+
+        // Caller falls back to block tracking, then block loop retries.
+        h.bundleManager.trackBundle(submittedBundle)
+        await h.bundleManager.processIncludedBundle({
+            submittedBundle,
+            bundleReceipt,
+            blockReceivedTimestamp: 5000
+        })
+
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
+        expect(h.removeSubmittedUserOps).toHaveBeenCalledTimes(2)
+        expect(h.emitIncludedOnChain).toHaveBeenCalledTimes(1)
+        expect(h.bundleManager.getPendingBundles()).toEqual([])
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(false)
     })
 
     it("B7: emits the event matching each receipt and keeps shared counters", async () => {
@@ -697,5 +825,103 @@ describe("BundleManager.processRevertedBundle", () => {
         expect(
             resubmitUserOps.mock.calls[0][0].userOps[0].submissionAttempts
         ).toBe(1)
+    })
+
+    it("keeps a reverted bundle tracked on removal failure and skips wallet release on retry", async () => {
+        const h = createHarness()
+        const resubmitUserOps = vi.fn().mockResolvedValue(undefined)
+        Object.assign(
+            (h.bundleManager as unknown as { mempool: object }).mempool,
+            { resubmitUserOps }
+        )
+        const error = new Error("remove submitted failed")
+        h.removeSubmittedUserOps.mockRejectedValueOnce(error)
+
+        const opB = makeUserOpInfo(2)
+        vi.mocked(filterOpsAndEstimateGas).mockResolvedValueOnce({
+            status: "success",
+            userOpsToBundle: [opB],
+            rejectedUserOps: []
+        } as unknown as Awaited<ReturnType<typeof filterOpsAndEstimateGas>>)
+
+        const submittedBundle = makeSubmittedBundle([makeUserOpInfo(1), opB])
+        const args = {
+            submittedBundle,
+            blockReceivedTimestamp: 5000,
+            bundleReceipt: {
+                status: "reverted",
+                transactionHash: TX,
+                blockNumber: 2n
+            } as unknown as BundleStatus<"reverted">,
+            block: { baseFeePerGas: 1n } as never
+        }
+        h.bundleManager.trackBundle(submittedBundle)
+
+        await expect(h.bundleManager.processRevertedBundle(args)).rejects.toBe(
+            error
+        )
+
+        expect(h.bundleManager.getPendingBundles()).toEqual([submittedBundle])
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(true)
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
+        expect(resubmitUserOps).not.toHaveBeenCalled()
+
+        await h.bundleManager.processRevertedBundle(args)
+
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
+        expect(h.removeSubmittedUserOps).toHaveBeenCalledTimes(2)
+        expect(resubmitUserOps).toHaveBeenCalledTimes(1)
+        expect(h.bundleManager.getPendingBundles()).toEqual([])
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(false)
+    })
+
+    it("keeps a reverted bundle tracked on resubmit failure without re-releasing wallet or removing submitted ops", async () => {
+        const h = createHarness()
+        const error = new Error("resubmit failed")
+        const resubmitUserOps = vi
+            .fn()
+            .mockRejectedValueOnce(error)
+            .mockResolvedValueOnce(undefined)
+        Object.assign(
+            (h.bundleManager as unknown as { mempool: object }).mempool,
+            { resubmitUserOps }
+        )
+
+        const opB = makeUserOpInfo(2)
+        vi.mocked(filterOpsAndEstimateGas).mockResolvedValue({
+            status: "success",
+            userOpsToBundle: [opB],
+            rejectedUserOps: []
+        } as unknown as Awaited<ReturnType<typeof filterOpsAndEstimateGas>>)
+
+        const submittedBundle = makeSubmittedBundle([makeUserOpInfo(1), opB])
+        const args = {
+            submittedBundle,
+            blockReceivedTimestamp: 5000,
+            bundleReceipt: {
+                status: "reverted",
+                transactionHash: TX,
+                blockNumber: 2n
+            } as unknown as BundleStatus<"reverted">,
+            block: { baseFeePerGas: 1n } as never
+        }
+        h.bundleManager.trackBundle(submittedBundle)
+
+        await expect(h.bundleManager.processRevertedBundle(args)).rejects.toBe(
+            error
+        )
+
+        expect(h.bundleManager.getPendingBundles()).toEqual([submittedBundle])
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(true)
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
+        expect(h.removeSubmittedUserOps).toHaveBeenCalledTimes(1)
+
+        await h.bundleManager.processRevertedBundle(args)
+
+        expect(h.markWalletProcessed).toHaveBeenCalledTimes(1)
+        expect(h.removeSubmittedUserOps).toHaveBeenCalledTimes(1)
+        expect(resubmitUserOps).toHaveBeenCalledTimes(2)
+        expect(h.bundleManager.getPendingBundles()).toEqual([])
+        expect(h.bundleManager.hasReleasedWallet(submittedBundle)).toBe(false)
     })
 })

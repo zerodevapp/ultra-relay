@@ -28,6 +28,12 @@ import { filterOpsAndEstimateGas } from "./filterOpsAndEstimateGas"
 import { type BundleStatus, getBundleStatus } from "./getBundleStatus"
 import { computeInclusionTimings } from "./inclusionTimings"
 
+type BundleCleanupState = {
+    walletReleased: boolean
+    submittedOpsRemoved: boolean
+    settledUserOps: Set<HexData32>
+}
+
 export class BundleManager {
     private reputationManager: InterfaceReputationManager
     private config: AltoConfig
@@ -39,6 +45,7 @@ export class BundleManager {
     private senderManager: SenderManager
     private cachedLatestBlock: { value: bigint; timestamp: number } | null
     private pendingBundles: Map<string, SubmittedBundleInfo> = new Map()
+    private bundleCleanupState: Map<string, BundleCleanupState> = new Map()
     private receiptCache: ReceiptCache
     private gasPriceManager: GasPriceManager
 
@@ -116,11 +123,15 @@ export class BundleManager {
         const { transactionHash, blockNumber, userOpReceipts } = bundleReceipt
 
         // Cleanup bundle
-        await this.freeSubmittedBundle(submittedBundle)
+        const state = await this.freeSubmittedBundle(submittedBundle)
 
         // Preserve per-op ordering while overlapping independent I/O waits.
         const results = await Promise.allSettled(
             userOps.map(async (userOpInfo) => {
+                if (state.settledUserOps.has(userOpInfo.userOpHash)) {
+                    return
+                }
+
                 const userOpReceipt = userOpReceipts[userOpInfo.userOpHash]
 
                 // Cache the receipt
@@ -137,6 +148,8 @@ export class BundleManager {
                     entryPoint,
                     blockReceivedTimestamp
                 )
+
+                state.settledUserOps.add(userOpInfo.userOpHash)
             })
         )
         const failure = results.find(
@@ -146,6 +159,8 @@ export class BundleManager {
         if (failure) {
             throw failure.reason
         }
+
+        this.stopTrackingBundle(submittedBundle)
     }
 
     /**
@@ -196,6 +211,8 @@ export class BundleManager {
                     reason: "sibling_op_reverted"
                 })
             }
+
+            this.stopTrackingBundle(submittedBundle)
 
             const { rejectedUserOps } = filterOpsResult
 
@@ -260,19 +277,53 @@ export class BundleManager {
         return latestBlock
     }
 
-    // Free executors and remove userOps from mempool.
-    private async freeSubmittedBundle(submittedBundle: SubmittedBundleInfo) {
-        const { executor, bundle } = submittedBundle
-        const { userOps, entryPoint } = bundle
+    private getOrCreateCleanupState(uid: string): BundleCleanupState {
+        let state = this.bundleCleanupState.get(uid)
+        if (!state) {
+            state = {
+                walletReleased: false,
+                submittedOpsRemoved: false,
+                settledUserOps: new Set()
+            }
+            this.bundleCleanupState.set(uid, state)
+        }
+        return state
+    }
 
-        this.stopTrackingBundle(submittedBundle)
-        await this.senderManager.markWalletProcessed(executor)
-        await this.mempool.removeSubmittedUserOps({ entryPoint, userOps })
+    // Free executors and remove userOps from mempool. Idempotent across retries
+    // so a failed settle can stay tracked and retry without releasing the
+    // executor wallet a second time.
+    private async freeSubmittedBundle(
+        submittedBundle: SubmittedBundleInfo
+    ): Promise<BundleCleanupState> {
+        const { uid, executor, bundle } = submittedBundle
+        const { userOps, entryPoint } = bundle
+        const state = this.getOrCreateCleanupState(uid)
+
+        if (!state.walletReleased) {
+            await this.senderManager.markWalletProcessed(executor)
+            state.walletReleased = true
+        }
+
+        if (!state.submittedOpsRemoved) {
+            await this.mempool.removeSubmittedUserOps({ entryPoint, userOps })
+            state.submittedOpsRemoved = true
+        }
+
+        return state
     }
 
     // Stop tracking bundle in event resubmit fails
     public stopTrackingBundle(submittedBundle: SubmittedBundleInfo) {
         this.pendingBundles.delete(submittedBundle.uid)
+        this.bundleCleanupState.delete(submittedBundle.uid)
+    }
+
+    public hasReleasedWallet(submittedBundle: SubmittedBundleInfo): boolean {
+        return (
+            this.bundleCleanupState.get(submittedBundle.uid)?.walletReleased ??
+            false
+        )
     }
 
     private async processIncludedUserOp(

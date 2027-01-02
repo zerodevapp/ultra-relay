@@ -94,13 +94,15 @@ const createHarness = (
         }
     )
     const processRevertedBundle = vi.fn()
+    const hasReleasedWallet = vi.fn(() => false)
 
     const bundleManager = {
         getPendingBundles: vi.fn(() => pendingBundles),
         getBundleStatuses,
         processIncludedBundle,
         processRevertedBundle,
-        stopTrackingBundle: vi.fn()
+        stopTrackingBundle: vi.fn(),
+        hasReleasedWallet
     }
 
     const watchBlocks = vi.fn(
@@ -171,6 +173,7 @@ const createHarness = (
         getBundleStatuses,
         processIncludedBundle,
         processRevertedBundle,
+        hasReleasedWallet,
         tryGetNetworkGasPrice,
         getBaseFee,
         potentiallyResubmitBundle,
@@ -1142,6 +1145,22 @@ describe("handleBlock fee and branch dependencies", () => {
         await run.done
 
         expect(run.state.error).toBe(error)
+    })
+
+    it("E15: a not_found bundle whose wallet was already released is not resubmitted", async () => {
+        const retrying = createBundle({ uid: "0xretrying" })
+        const h = setup([retrying])
+        h.hasReleasedWallet.mockReturnValue(true)
+        h.getBundleStatuses.mockResolvedValueOnce([notFoundStatus])
+        h.executorManager.startWatchingBlocks()
+
+        const run = startRun(h)
+        await flush()
+        await run.done
+
+        expect(run.state).toEqual({ settled: true })
+        expect(h.potentiallyResubmitBundle).not.toHaveBeenCalled()
+        expect(h.getPending()).toEqual([retrying])
     })
 })
 
@@ -2662,7 +2681,7 @@ describe("sendBundleToExecutor with a sync send receipt", () => {
         expect(send.trackBundle).toHaveBeenCalledTimes(1)
     })
 
-    it("S4: a processing failure is logged and the bundle stays untracked", async () => {
+    it("S4: a processing failure is logged and falls back to block tracking", async () => {
         const send = sendWithReceipt("included")
         send.processIncludedBundle.mockRejectedValueOnce(
             new Error("store down")
@@ -2676,7 +2695,28 @@ describe("sendBundleToExecutor with a sync send receipt", () => {
             expect.objectContaining({ transactionHash: TX_HASH }),
             "failed to process the sync send receipt"
         )
-        expect(send.trackBundle).not.toHaveBeenCalled()
+        expect(send.trackBundle).toHaveBeenCalledTimes(1)
+        expect(send.manager.startWatchingBlocks).toHaveBeenCalledTimes(1)
+        expect(send.manager.updateTransactionCostMetrics).not.toHaveBeenCalled()
+    })
+
+    it("S4b: a reverted processing failure is logged and falls back to block tracking", async () => {
+        const send = sendWithReceipt("reverted")
+        send.processRevertedBundle.mockRejectedValueOnce(
+            new Error("store down")
+        )
+
+        await expect(
+            sendBundleToExecutor.call(send.manager, makeBundle(makeUserOps()))
+        ).resolves.toBe(TX_HASH)
+
+        expect(send.logger.error).toHaveBeenCalledWith(
+            expect.objectContaining({ transactionHash: TX_HASH }),
+            "failed to process the sync send receipt"
+        )
+        expect(send.trackBundle).toHaveBeenCalledTimes(1)
+        expect(send.manager.startWatchingBlocks).toHaveBeenCalledTimes(1)
+        expect(send.manager.updateTransactionCostMetrics).not.toHaveBeenCalled()
     })
 
     it("S8: settles from rpc-url's receipt, not the send endpoint's copy", async () => {

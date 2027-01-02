@@ -724,9 +724,8 @@ export class ExecutorManager {
     }
 
     // Settles a sync-sent bundle as a block run would, from rpc-url's copy of
-    // the receipt. The bundle is never tracked, so no block run can process it
-    // a second time.
-    // Returns false when it cannot settle now and the caller tracks it instead.
+    // the receipt. Returns false when it cannot settle now (including on a
+    // processing error) so the caller tracks the bundle for block-loop retry.
     private async settleSyncReceipt(
         submittedBundle: SubmittedBundleInfo,
         receipt: BundleTransactionReceipt | undefined
@@ -767,6 +766,7 @@ export class ExecutorManager {
                 { err, transactionHash: receipt.transactionHash },
                 "failed to process the sync send receipt"
             )
+            return false
         }
         return true
     }
@@ -948,6 +948,12 @@ export class ExecutorManager {
 
                 if (bundleStatus.status === "not_found") {
                     summary.notMined++
+                    // A bundle that already released its wallet in a failed
+                    // settle cannot be replaced or rotated; wait for the
+                    // receipt to return.
+                    if (this.bundleManager.hasReleasedWallet(submittedBundle)) {
+                        return
+                    }
                     const [networkGasPrice, networkBaseFee] = await networkFees
                     this.potentiallyResubmitBundle({
                         blockReceivedTimestamp,
